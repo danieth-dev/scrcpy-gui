@@ -10,7 +10,7 @@
   const state = {
     devices: [],
     sessions: {},         // serial -> { serial, mode, startedAt, resolution, fps, pid }
-    vcam: { running: false, serial: null, isDriverInstalled: false, fps: 0 },
+    vcam: { running: false, serial: null, isDriverInstalled: false, fps: 0, startedAt: null, resolution: null, profile: null },
     selectedDevice: null,
     settings: loadSettings(),
     recents: loadRecents(),
@@ -96,7 +96,13 @@
   const modalLaunch = $('modalLaunch');
   const modalCamera = $('modalCamera');
   const modalVirtualCamera = $('modalVirtualCamera');
+  const modalVirtualCameraLabel = $('modalVirtualCameraLabel');
   const modalDisconnect = $('modalDisconnect');
+  const confirmDialog = $('confirmDialog');
+  const confirmTitle = $('confirmTitle');
+  const confirmMessage = $('confirmMessage');
+  const confirmClose = $('confirmClose');
+  const confirmOkBtn = $('confirmOkBtn');
   const vcamDriverStatus = $('vcamDriverStatus');
   const btnInstallVcam = $('btnInstallVcam');
   const toastContainer = $('toastContainer');
@@ -300,8 +306,46 @@
   }
 
   // ── 8. Renderizado de Dispositivos ────────────────────────────────
-  function renderDeviceCards() {
+  let lastDevicesRenderKey = null;
+
+  function buildDevicesRenderKey() {
+    const devices = state.devices || [];
+    if (!devices.length) return 'EMPTY';
+    return devices.map((dev) => {
+      const s = state.sessions[dev.serial];
+      const vcam = state.vcam && state.vcam.running && state.vcam.serial === dev.serial;
+      const h = (state.health || {})[dev.serial];
+      const hKey = h && h.active !== false && h.batteryTemp != null
+        ? `${Number(h.batteryTemp).toFixed(1)}:${h.level || 0}:${h.thermalStatus ?? 0}:${h.protection !== false}`
+        : '';
+      const rec = !!(state.reconnecting || {})[dev.serial];
+      return [
+        dev.serial, dev.brand, dev.model, dev.isWifi ? 1 : 0, dev.androidVersion, dev.batteryLevel,
+        s ? `S:${s.mode}:${s.resolution}:${s.fps}` : '',
+        vcam ? `V:${state.vcam.resolution || ''}` : '',
+        hKey, rec ? 1 : 0,
+      ].join('|');
+    }).join('\n');
+  }
+
+  function renderDeviceCards({ force = false } = {}) {
     if (!devicesList) return;
+
+    const key = buildDevicesRenderKey();
+    if (!force && key === lastDevicesRenderKey) return;
+    lastDevicesRenderKey = key;
+
+    // Preservar el foco de teclado si el usuario estaba navegando las tarjetas.
+    let focusTarget = null;
+    const activeEl = document.activeElement;
+    if (activeEl && devicesList.contains(activeEl)) {
+      const activeCard = activeEl.closest('.device');
+      const btnCls = ['go', 'stop', 'btn-cam', 'btn-vcam', 'btn-more'].find((c) => activeEl.classList.contains(c));
+      if (activeCard?.dataset?.serial && btnCls) {
+        focusTarget = { serial: activeCard.dataset.serial, cls: btnCls };
+      }
+    }
+
     devicesList.innerHTML = '';
 
     const devices = state.devices;
@@ -309,6 +353,7 @@
 
     if (!hasDevices) {
       viewDevices.classList.add('is-empty');
+      populateUsbSelect();
       return;
     }
 
@@ -316,12 +361,23 @@
 
     devices.forEach((dev) => {
       const isRunning = !!state.sessions[dev.serial];
-      const isVcamRunning = state.vcam && state.vcam.running && state.vcam.serial === dev.serial;
+      const isVcamRunning = !!(state.vcam && state.vcam.running && state.vcam.serial === dev.serial);
       const session = state.sessions[dev.serial] || {};
+      const showVcamStrip = isVcamRunning && !isRunning;
       const card = document.createElement('article');
       card.className = 'device';
       card.dataset.serial = dev.serial;
       card.dataset.live = (isRunning || isVcamRunning) ? 'true' : 'false';
+
+      const liveTag = showVcamStrip ? 'Cámara virtual' : 'En vivo';
+      const liveRes = showVcamStrip
+        ? (state.vcam.resolution || '1920x1080').replace('x', '×')
+        : (session.resolution || 'nativa');
+      const liveFpsHtml = showVcamStrip
+        ? `<span class="vcam-fps" title="Decodificados: ${state.vcam.decodedFps ?? '—'} fps · Descartados (2 s): ${state.vcam.dropped ?? '—'}">${state.vcam.fps ? state.vcam.fps : '—'} fps</span>`
+        : `<span>${session.fps || state.settings.maxFps || 30} fps</span>`;
+      const timerKind = showVcamStrip ? 'vcam' : 'window';
+      const timerStart = showVcamStrip ? state.vcam.startedAt : session.startedAt;
 
       card.innerHTML = `
         <div class="device-top">
@@ -345,16 +401,16 @@
             <span class="batt-bar" aria-hidden="true">${renderBattBar(dev.batteryLevel)}</span>
             ${escHtml(dev.batteryLevel)}%
           </span>` : ''}
-          ${isVcamRunning ? `<span class="chip" style="color:var(--accent);border-color:var(--accent)">DirectShow OBS Activo</span>` : ''}
+          ${isVcamRunning ? `<span class="chip" style="color:var(--accent);border-color:var(--accent)">Cámara virtual activa</span>` : ''}
           ${renderHealthChip(dev.serial)}
-          ${(state.reconnecting || {})[dev.serial] ? `<span class="chip temp warm">Reconectando…</span>` : ''}
+          ${(state.reconnecting || {})[dev.serial] ? `<span class="chip temp warm reconn">Reconectando…</span>` : ''}
         </div>
         <div class="live-strip">
-          <span class="tag"><span class="led"></span>${isVcamRunning ? 'Webcam OBS' : 'En vivo'}</span>
+          <span class="tag"><span class="led"></span>${liveTag}</span>
           <span class="readout mono">
-            <span class="session-res">${isVcamRunning ? (state.vcam.resolution || '1920x1080').replace('x', '×') : (session.resolution || '1080×2400')}</span>
-            <span${isVcamRunning ? ` class="vcam-fps" title="Decodificados: ${state.vcam.decodedFps ?? '—'} fps · Descartados (2 s): ${state.vcam.dropped ?? '—'}"` : ''}>${isVcamRunning ? (state.vcam.fps ? state.vcam.fps : '—') : (session.fps || state.settings.maxFps || 30)} fps</span>
-            <span class="session-timer">${formatDuration(session.startedAt)}</span>
+            <span class="session-res">${escHtml(liveRes)}</span>
+            ${liveFpsHtml}
+            <span class="session-timer" data-timer-kind="${timerKind}">${formatDuration(timerStart)}</span>
           </span>
         </div>
         <div class="actions">
@@ -367,7 +423,7 @@
           <button class="btn btn-icon btn-cam" aria-label="Cámara en ventana" title="Cámara en ventana">
             <svg class="ico"><use href="#i-camera"/></svg>
           </button>
-          <button class="btn btn-icon btn-vcam ${isVcamRunning ? 'btn-danger' : ''}" aria-label="Cámara Virtual DirectShow (OBS / Windows)" title="${isVcamRunning ? 'Detener Cámara Virtual DirectShow' : 'Iniciar Cámara Virtual DirectShow (OBS / Windows)'}">
+          <button class="btn btn-icon btn-vcam ${isVcamRunning ? 'btn-danger' : ''}" aria-label="Cámara virtual" title="${isVcamRunning ? 'Detener cámara virtual' : 'Iniciar cámara virtual (webcam)'}">
             <svg class="ico"><use href="${isVcamRunning ? '#i-stop' : '#i-vcam'}"/></svg>
           </button>
         </div>
@@ -375,7 +431,13 @@
 
       // Eventos directos
       card.querySelector('.go').addEventListener('click', () => launchSession(dev.serial, 'mirror'));
-      card.querySelector('.stop').addEventListener('click', () => stopSession(dev.serial));
+      card.querySelector('.stop').addEventListener('click', () => {
+        if (state.sessions[dev.serial]) {
+          stopSession(dev.serial);
+        } else if (state.vcam.running && state.vcam.serial === dev.serial) {
+          toggleVirtualCam(dev.serial);
+        }
+      });
       card.querySelector('.btn-cam').addEventListener('click', () => launchSession(dev.serial, 'camera'));
       card.querySelector('.btn-vcam').addEventListener('click', () => toggleVirtualCam(dev.serial));
       card.querySelector('.btn-more').addEventListener('click', () => openDeviceModal(dev));
@@ -383,6 +445,11 @@
       devicesList.appendChild(card);
     });
 
+    if (focusTarget) {
+      const targetCard = [...devicesList.querySelectorAll('.device')].find((c) => c.dataset.serial === focusTarget.serial);
+      const targetBtn = targetCard?.querySelector(`.${focusTarget.cls}`);
+      if (targetBtn && targetBtn.offsetParent !== null) targetBtn.focus({ preventScroll: true });
+    }
 
     populateUsbSelect();
   }
@@ -411,7 +478,8 @@
     sessionsList.innerHTML = '';
 
     const sessionSerials = Object.keys(state.sessions);
-    const count = sessionSerials.length;
+    const hasVcam = !!(state.vcam && state.vcam.running && state.vcam.serial);
+    const count = sessionSerials.length + (hasVcam ? 1 : 0);
 
     // Actualizar badge en la navegación
     if (sessionsBadge) {
@@ -435,6 +503,7 @@
 
       const card = document.createElement('article');
       card.className = 'device session';
+      card.dataset.serial = serial;
       card.dataset.live = 'true';
       card.innerHTML = `
         <div class="device-top">
@@ -447,7 +516,7 @@
         <div class="meta">
           <span class="chip">
             <svg class="ico"><use href="${isCam ? '#i-camera' : '#i-monitor'}"/></svg>
-            ${isCam ? 'Cámara' : 'Pantalla'}
+            ${isCam ? 'Cámara en ventana' : 'Pantalla'}
           </span>
           <span class="chip">
             <svg class="ico"><use href="${dev.isWifi ? '#i-wifi' : '#i-usb'}"/></svg>
@@ -457,9 +526,9 @@
         <div class="live-strip" style="display:flex">
           <span class="tag"><span class="led"></span>En vivo</span>
           <span class="readout mono">
-            <span class="session-res">${session.resolution || '1080×2400'}</span>
+            <span class="session-res">${escHtml(session.resolution || 'nativa')}</span>
             <span>${session.fps || state.settings.maxFps || 30} fps</span>
-            <span class="session-timer">${formatDuration(session.startedAt)}</span>
+            <span class="session-timer" data-timer-kind="window">${formatDuration(session.startedAt)}</span>
           </span>
         </div>
         <div class="actions">
@@ -472,6 +541,50 @@
       card.querySelector('.stop').addEventListener('click', () => stopSession(serial));
       sessionsList.appendChild(card);
     });
+
+    if (hasVcam) {
+      const serial = state.vcam.serial;
+      const dev = state.devices.find((d) => d.serial === serial) || { serial };
+      const card = document.createElement('article');
+      card.className = 'device session';
+      card.dataset.serial = serial;
+      card.dataset.live = 'true';
+      card.innerHTML = `
+        <div class="device-top">
+          <div class="thumb"><svg class="ico"><use href="#i-vcam"/></svg></div>
+          <div>
+            <h3>${escHtml(dev.brand ? `${dev.brand} ${dev.model}` : dev.model || serial)}</h3>
+            <span class="serial mono">${escHtml(serial)}</span>
+          </div>
+        </div>
+        <div class="meta">
+          <span class="chip" style="color:var(--accent);border-color:var(--accent)">
+            <svg class="ico"><use href="#i-vcam"/></svg>
+            Cámara virtual
+          </span>
+          <span class="chip">
+            <svg class="ico"><use href="${dev.isWifi ? '#i-wifi' : '#i-usb'}"/></svg>
+            ${dev.isWifi ? 'Wi-Fi' : 'USB'}
+          </span>
+        </div>
+        <div class="live-strip" style="display:flex">
+          <span class="tag"><span class="led"></span>Cámara virtual</span>
+          <span class="readout mono">
+            <span class="session-res">${escHtml((state.vcam.resolution || '1920x1080').replace('x', '×'))}</span>
+            <span class="vcam-fps" title="Decodificados: ${state.vcam.decodedFps ?? '—'} fps · Descartados (2 s): ${state.vcam.dropped ?? '—'}">${state.vcam.fps ? state.vcam.fps : '—'} fps</span>
+            <span class="session-timer" data-timer-kind="vcam">${formatDuration(state.vcam.startedAt)}</span>
+          </span>
+        </div>
+        <div class="actions">
+          <button class="btn btn-danger stop">
+            <svg class="ico"><use href="#i-stop"/></svg>Detener
+          </button>
+        </div>
+      `;
+
+      card.querySelector('.stop').addEventListener('click', () => toggleVirtualCam(serial));
+      sessionsList.appendChild(card);
+    }
   }
 
   // ── 10. Lista de Dispositivos Recientes (Wi-Fi) ───────────────────
@@ -585,16 +698,27 @@
 
   async function stopAllSessions() {
     const serials = Object.keys(state.sessions);
+    const hadVcam = state.vcam.running;
     state.sessions = {};
+    if (hadVcam) {
+      state.vcam.running = false;
+      state.vcam.serial = null;
+      state.vcam.startedAt = null;
+      state.vcam.resolution = null;
+      state.vcam.profile = null;
+    }
     renderDeviceCards();
     renderSessionsUI();
     for (const s of serials) {
       await window.api.stopScrcpy(s);
     }
+    if (hadVcam) {
+      await window.api.vcamStop();
+    }
     showToast('Todas las sesiones detenidas', 'info');
   }
 
-  // ── 12.5 Cámara Virtual DirectShow (OBS / Windows) ─────────────────
+  // ── 12.5 Cámara Virtual (Unity Video Capture) ──────────────────────
   async function updateVcamStatus() {
     try {
       const status = await window.api.vcamGetStatus();
@@ -603,6 +727,9 @@
       state.vcam.serial = status.serial || null;
       state.vcam.isDriverInstalled = !!status.isDriverInstalled;
       state.vcam.fps = status.fps || 0;
+      state.vcam.resolution = status.resolution || null;
+      state.vcam.profile = status.profile || null;
+      state.vcam.startedAt = status.running ? (status.startedAt || state.vcam.startedAt || Date.now()) : null;
 
       if (vcamDriverStatus) {
         const has64 = state.vcam.isDriverInstalled;
@@ -630,6 +757,7 @@
         }
       }
       renderDeviceCards();
+      renderSessionsUI();
     } catch (err) {
       console.error('[vcam] Error al obtener estado:', err);
     }
@@ -640,16 +768,21 @@
       await window.api.vcamStop();
       state.vcam.running = false;
       state.vcam.serial = null;
+      state.vcam.startedAt = null;
+      state.vcam.resolution = null;
+      state.vcam.profile = null;
       renderDeviceCards();
-      showToast('Cámara Virtual detenida', 'info');
+      renderSessionsUI();
+      showToast('Cámara virtual detenida', 'info');
       return;
     }
 
     if (!state.vcam.isDriverInstalled) {
-      const ok = confirm(
-        'El Driver DirectShow no está instalado en Windows aún.\n\n' +
-        '¿Deseas registrarlo ahora? (Aparecerá el aviso de Administrador de Windows para registrar "Unity Video Capture")'
-      );
+      const ok = await showConfirmDialog({
+        title: 'Instalar driver de cámara virtual',
+        message: 'El driver «Unity Video Capture» aún no está registrado en Windows. ¿Quieres instalarlo ahora? Windows pedirá permiso de Administrador una sola vez.',
+        okLabel: 'Instalar driver',
+      });
       if (ok) {
         await window.api.vcamInstallDriver();
         showToast('Abriendo instalador del driver con permisos de Administrador…', 'info');
@@ -658,7 +791,7 @@
       return;
     }
 
-    showToast('Iniciando Cámara Virtual DirectShow…', 'info');
+    showToast('Iniciando cámara virtual…', 'info');
     state.vcam.fps = 0;
     state.vcam.decodedFps = undefined;
     state.vcam.dropped = undefined;
@@ -668,6 +801,7 @@
     if (res && res.ok) {
       state.vcam.running = true;
       state.vcam.serial = serial;
+      state.vcam.startedAt = res.startedAt || Date.now();
       state.vcam.profile = res.profile || null;
       if (res.profile) {
         const p = res.profile;
@@ -675,13 +809,32 @@
         state.vcam.resolution = rot ? `${p.height}x${p.width}` : `${p.width}x${p.height}`;
       }
       renderDeviceCards();
-      showProfileNotes(res.profile, 'Cámara Virtual activa en "Unity Video Capture"');
+      renderSessionsUI();
+      showProfileNotes(res.profile, 'Cámara virtual activa en «Unity Video Capture»');
     } else {
       showToast('Error iniciando cámara virtual: ' + (res?.error || 'Desconocido'), 'error');
     }
   }
 
-  // ── 13. Modal de Dispositivo ───────────────────────────────────────
+  // ── 13. Modal de Dispositivo y Confirmación (<dialog> nativo) ──────
+  function showConfirmDialog({ title, message, okLabel = 'Continuar' }) {
+    if (!confirmDialog || typeof confirmDialog.showModal !== 'function') {
+      return Promise.resolve(window.confirm(message));
+    }
+    if (confirmTitle) confirmTitle.textContent = title;
+    if (confirmMessage) confirmMessage.textContent = message;
+    if (confirmOkBtn) confirmOkBtn.textContent = okLabel;
+
+    return new Promise((resolve) => {
+      const onClose = () => {
+        const confirmed = confirmDialog.returnValue === 'ok';
+        confirmDialog.returnValue = '';
+        resolve(confirmed);
+      };
+      confirmDialog.addEventListener('close', onClose, { once: true });
+      confirmDialog.showModal();
+    });
+  }
 
   function openDeviceModal(dev) {
     state.selectedDevice = dev;
@@ -703,19 +856,40 @@
       </div>
     `;
 
-    deviceModal.classList.add('active');
+    if (modalVirtualCameraLabel) {
+      const vcamHere = state.vcam.running && state.vcam.serial === dev.serial;
+      modalVirtualCameraLabel.textContent = vcamHere ? 'Detener cámara virtual' : 'Cámara virtual';
+    }
+
+    if (!deviceModal.open) {
+      deviceModal.showModal();
+    }
   }
 
   function closeDeviceModal() {
-    if (deviceModal) deviceModal.classList.remove('active');
+    if (deviceModal && deviceModal.open) deviceModal.close();
   }
 
   function setupModal() {
     if (modalClose) modalClose.addEventListener('click', closeDeviceModal);
-    if (deviceModal) {
-      deviceModal.addEventListener('click', (e) => {
-        if (e.target === deviceModal) closeDeviceModal();
-      });
+    if (confirmClose && confirmDialog) {
+      confirmClose.addEventListener('click', () => confirmDialog.close('cancel'));
+    }
+
+    // Fallback de light-dismiss para WebViews sin soporte nativo de `closedby="any"`.
+    if (!('closedBy' in HTMLDialogElement.prototype)) {
+      const outside = (e, dialog) => {
+        const r = dialog.getBoundingClientRect();
+        return e.clientX < r.left || e.clientX > r.right || e.clientY < r.top || e.clientY > r.bottom;
+      };
+      for (const dialog of $$('dialog[closedby="any"]')) {
+        let pressedOutside = false;
+        dialog.addEventListener('pointerdown', (e) => { pressedOutside = outside(e, dialog); });
+        dialog.addEventListener('pointerup', (e) => {
+          if (pressedOutside && outside(e, dialog)) dialog.close();
+          pressedOutside = false;
+        });
+      }
     }
 
     if (modalLaunch) {
@@ -746,14 +920,19 @@
       });
     }
 
-
     if (modalDisconnect) {
       modalDisconnect.addEventListener('click', async () => {
         if (state.selectedDevice) {
-          const serial = state.selectedDevice.serial;
+          const dev = state.selectedDevice;
+          const serial = dev.serial;
           closeDeviceModal();
-          await stopSession(serial);
-          if (state.selectedDevice.isWifi) {
+          if (state.sessions[serial]) {
+            await stopSession(serial);
+          }
+          if (state.vcam.running && state.vcam.serial === serial) {
+            await toggleVirtualCam(serial);
+          }
+          if (dev.isWifi) {
             await window.api.disconnect(serial);
             showToast('Dispositivo Wi-Fi desconectado', 'info');
             refreshDevices();
@@ -914,6 +1093,8 @@
         state.settings = defaultSettings();
         saveSettings();
         applySettingsToUI();
+        scheduleProfilePreview();
+        scheduleApplyLive();
         showToast('Ajustes restablecidos', 'info');
       });
     }
@@ -1371,7 +1552,18 @@
       window.api.onDeviceHealth((h) => {
         if (!h || !h.serial) return;
         state.health[h.serial] = { ...(state.health[h.serial] || {}), ...h };
-        renderDeviceCards();
+        // Actualizar el chip de temperatura en sitio si ya existe, sin reconstruir toda la rejilla.
+        const card = devicesList && [...devicesList.querySelectorAll('.device')].find((c) => c.dataset.serial === h.serial);
+        const existingChip = card?.querySelector('.meta > .chip.temp:not(.reconn)');
+        const nextHtml = renderHealthChip(h.serial);
+        if (card && existingChip && nextHtml) {
+          const tpl = document.createElement('template');
+          tpl.innerHTML = nextHtml.trim();
+          existingChip.replaceWith(tpl.content.firstChild);
+          lastDevicesRenderKey = buildDevicesRenderKey();
+        } else {
+          renderDeviceCards();
+        }
       });
     }
     if (window.api.onDeviceAlert) {
@@ -1387,6 +1579,9 @@
           if (state.vcam.serial === t.serial) {
             state.vcam.running = false;
             state.vcam.serial = null;
+            state.vcam.startedAt = null;
+            state.vcam.resolution = null;
+            state.vcam.profile = null;
           }
           renderSessionsUI();
           showToast(`Cámara detenida para proteger el teléfono${why}. Déjalo enfriar unos minutos.`, 'error');
@@ -1400,6 +1595,7 @@
             state.vcam.profile = t.vcamProfile;
             state.vcam.resolution = profileRes(t.vcamProfile);
           }
+          renderSessionsUI();
           showToast(t.level > 0
             ? `Protección térmica: ${THROTTLE_LABEL[t.level]}${why}`
             : 'El teléfono se enfrió: calidad completa restaurada', t.level > 0 ? 'warn' : 'success');
@@ -1465,7 +1661,13 @@
         state.vcam.fps = stats.fps;
         state.vcam.decodedFps = stats.decodedFps;
         state.vcam.dropped = stats.dropped;
-        renderDeviceCards();
+        // Actualizar los fps en sitio (Dispositivos y En uso) sin reconstruir las tarjetas.
+        const text = `${stats.fps ? stats.fps : '—'} fps`;
+        const title = `Decodificados: ${stats.decodedFps ?? '—'} fps · Descartados (2 s): ${stats.dropped ?? '—'}`;
+        $$('.vcam-fps').forEach((el) => {
+          el.textContent = text;
+          el.title = title;
+        });
       });
     }
 
@@ -1475,12 +1677,16 @@
         if (state.reconnecting && info && info.serial) delete state.reconnecting[info.serial];
         state.vcam.running = false;
         state.vcam.serial = null;
+        state.vcam.startedAt = null;
+        state.vcam.resolution = null;
+        state.vcam.profile = null;
         renderDeviceCards();
+        renderSessionsUI();
         if (info && info.error) {
           console.error('[vcam]', info.error);
-          showToast('Cámara Virtual detenida: ' + info.error, 'error');
+          showToast('Cámara virtual detenida: ' + info.error, 'error');
         } else if (wasRunning) {
-          showToast('Cámara Virtual DirectShow detenida', 'info');
+          showToast('Cámara virtual detenida', 'info');
         }
       });
     }
@@ -1509,10 +1715,16 @@
     // Timer de actualización de dispositivos cada 4s
     state.pollTimer = setInterval(refreshDevices, 4000);
 
-    // Timer de reloj para duraciones en vivo cada 1s
+    // Timer de reloj para duraciones en vivo cada 1s (ventanas y cámara virtual)
     state.clockTimer = setInterval(() => {
-      if (Object.keys(state.sessions).length > 0) {
+      if (Object.keys(state.sessions).length > 0 || state.vcam.running) {
         $$('.session-timer').forEach((el) => {
+          if (el.dataset.timerKind === 'vcam') {
+            if (state.vcam.running && state.vcam.startedAt) {
+              el.textContent = formatDuration(state.vcam.startedAt);
+            }
+            return;
+          }
           const card = el.closest('.device');
           const serial = card?.dataset?.serial;
           if (serial && state.sessions[serial]) {

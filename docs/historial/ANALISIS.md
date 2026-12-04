@@ -1,4 +1,6 @@
-# Análisis y Arquitectura de scrcpy GUI
+# Análisis y Arquitectura de scrcpy GUI (Histórico v1.3 → inicio v2.0)
+
+> **Nota histórica:** este documento refleja la etapa previa a la v2.0.0 final. El soporte de iPhone (ScrcpyCam, UxPlay) y OBS Virtual Cam se eliminó en v2.0.0 en favor de una cámara virtual nativa para Android. Para la arquitectura actual, consulta [README.md](../../README.md).
 
 ## 1. Qué es el proyecto
 

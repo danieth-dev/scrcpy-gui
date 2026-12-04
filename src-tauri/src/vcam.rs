@@ -35,8 +35,11 @@ const LOG_CAP: usize = 16 * 1024;
 
 // ── FFI Win32 mínimo para la memoria compartida de Unity Capture ─────────
 
+#[allow(clippy::upper_case_acronyms)]
 type HANDLE = *mut c_void;
+#[allow(clippy::upper_case_acronyms)]
 type BOOL = i32;
+#[allow(clippy::upper_case_acronyms)]
 type DWORD = u32;
 
 const PAGE_READWRITE: DWORD = 0x04;
@@ -246,6 +249,8 @@ pub struct VcamStatus {
     pub serial: Option<String>,
     pub resolution: Option<String>,
     pub fps: Option<u32>,
+    #[serde(rename = "startedAt")]
+    pub started_at: Option<u64>,
     pub profile: Option<ResolvedProfile>,
     pub error: Option<String>,
 }
@@ -256,6 +261,8 @@ struct ActiveVcamSession {
     profile: ResolvedProfile,
     /// Petición original (para relanzar con otro nivel de protección).
     request: ProfileRequest,
+    /// Marca temporal Unix (ms) de inicio de la sesión.
+    started_at: u64,
     stop: Arc<Notify>,
     /// true = parada interna por reinicio: no avisar a la UI de "detenida".
     quiet: Arc<AtomicBool>,
@@ -268,6 +275,8 @@ struct VcamState {
     session: Option<ActiveVcamSession>,
     next_generation: u64,
     last_error: Option<String>,
+    /// Arranque en curso (true = cancelado por el usuario antes de conectar).
+    starting: Option<Arc<AtomicBool>>,
     /// Reconexión automática en curso (true = cancelada por el usuario).
     reconnecting: Option<Arc<AtomicBool>>,
 }
@@ -275,6 +284,15 @@ struct VcamState {
 #[derive(Clone, Default)]
 pub struct VcamManager {
     state: Arc<Mutex<VcamState>>,
+    /// Indicador libre de bloqueos: hay sesión activa, arrancando o reconectando.
+    active: Arc<AtomicBool>,
+}
+
+fn now_ms() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0)
 }
 
 // ── Utilidades ────────────────────────────────────────────────────────────
@@ -346,9 +364,17 @@ fn random_scid() -> u32 {
 /// Con `adb forward`, adb acepta la conexión TCP aunque el servidor aún no
 /// escuche (y la cierra al instante). Pedimos `send_dummy_byte=true` para
 /// distinguir una conexión real: el servidor escribe 1 byte al aceptar.
-async fn connect_tunnel(port: u16, server: &mut Child, log: &SharedLog) -> Result<TcpStream, String> {
+async fn connect_tunnel(
+    port: u16,
+    server: &mut Child,
+    log: &SharedLog,
+    cancel: &AtomicBool,
+) -> Result<TcpStream, String> {
     let start = Instant::now();
     loop {
+        if cancel.load(Ordering::SeqCst) {
+            return Err("Inicio cancelado".into());
+        }
         if let Ok(Some(status)) = server.try_wait() {
             return Err(format!(
                 "El servidor scrcpy terminó ({status}) antes de conectar: {}",
@@ -380,25 +406,24 @@ const RECONNECT_WAIT_DEVICE: Duration = Duration::from_secs(20);
 /// Función normal (no async) para cortar el ciclo de tipos
 /// start -> supervisor -> reconexión -> start.
 fn schedule_reconnect(
-    state: Arc<Mutex<VcamState>>,
+    mgr: VcamManager,
     serial: String,
     request: ProfileRequest,
     app: AppHandle,
     first_error: String,
+    cancel: Arc<AtomicBool>,
 ) {
-    tokio::spawn(reconnect_task(state, serial, request, app, first_error));
+    tokio::spawn(reconnect_task(mgr, serial, request, app, first_error, cancel));
 }
 
 async fn reconnect_task(
-    state: Arc<Mutex<VcamState>>,
+    mgr: VcamManager,
     serial: String,
     request: ProfileRequest,
     app: AppHandle,
     first_error: String,
+    cancel: Arc<AtomicBool>,
 ) {
-    let cancel = Arc::new(AtomicBool::new(false));
-    state.lock().await.reconnecting = Some(cancel.clone());
-    let mgr = VcamManager { state: state.clone() };
     let tools = profile::tools();
     let mut last = first_error;
 
@@ -422,13 +447,18 @@ async fn reconnect_task(
         if online {
             // Dar un respiro a adb/cámara tras volver.
             tokio::time::sleep(Duration::from_secs(1)).await;
+            if cancel.load(Ordering::SeqCst) {
+                cancelled(&app);
+                return;
+            }
             match mgr.start(serial.clone(), request.clone(), app.clone()).await {
                 Ok(p) => {
                     {
-                        let mut st = state.lock().await;
+                        let mut st = mgr.state.lock().await;
                         if st.reconnecting.as_ref().is_some_and(|c| Arc::ptr_eq(c, &cancel)) {
                             st.reconnecting = None;
                         }
+                        mgr.sync_active(&st);
                     }
                     if cancel.load(Ordering::SeqCst) {
                         let _ = mgr.stop().await;
@@ -454,20 +484,48 @@ async fn reconnect_task(
 
     let msg = format!("Se perdió la conexión y no se pudo recuperar: {last}");
     {
-        let mut st = state.lock().await;
+        let mut st = mgr.state.lock().await;
         if st.reconnecting.as_ref().is_some_and(|c| Arc::ptr_eq(c, &cancel)) {
             st.reconnecting = None;
         }
         st.last_error = Some(msg.clone());
+        mgr.sync_active(&st);
     }
     let _ = app.emit("vcam:stopped", serde_json::json!({ "serial": serial, "error": msg }));
 }
 
 // ── Gestor ────────────────────────────────────────────────────────────────
 
+struct StartBundle {
+    prof: ResolvedProfile,
+    adb_path: std::path::PathBuf,
+    fwd_local: String,
+    server: Child,
+    server_log: SharedLog,
+    dec: decoder::Decoder,
+    sock: std::net::TcpStream,
+    sock_ctl: std::net::TcpStream,
+    sender: UnityCaptureSender,
+}
+
 impl VcamManager {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    fn sync_active(&self, st: &VcamState) {
+        self.active.store(
+            st.session.is_some() || st.starting.is_some() || st.reconnecting.is_some(),
+            Ordering::SeqCst,
+        );
+    }
+
+    pub fn has_active_session(&self) -> bool {
+        self.active.load(Ordering::SeqCst)
+    }
+
+    pub async fn active_started_at(&self) -> Option<u64> {
+        self.state.lock().await.session.as_ref().map(|s| s.started_at)
     }
 
     /// ¿Está registrado el filtro "Unity Video Capture"? `bits` = 64 o 32
@@ -510,6 +568,7 @@ impl VcamManager {
                     serial: Some(sess.serial.clone()),
                     resolution: Some(format!("{w}x{h}")),
                     fps: Some(sess.profile.fps),
+                    started_at: Some(sess.started_at),
                     profile: Some(sess.profile.clone()),
                     error: None,
                 }
@@ -521,23 +580,25 @@ impl VcamManager {
                 serial: None,
                 resolution: None,
                 fps: None,
+                started_at: None,
                 profile: None,
                 error: st.last_error.clone(),
             },
         }
     }
 
-    pub async fn start(
-        &self,
-        serial: String,
-        request: ProfileRequest,
-        app: AppHandle,
-    ) -> Result<ResolvedProfile, String> {
-        let mut st = self.state.lock().await;
-        if st.session.is_some() {
-            return Err("Ya hay una sesión de Cámara Virtual en ejecución".into());
-        }
-        st.last_error = None;
+    async fn start_setup(
+        serial: &str,
+        request: &ProfileRequest,
+        cancel: &AtomicBool,
+    ) -> Result<StartBundle, String> {
+        let check_cancel = || -> Result<(), String> {
+            if cancel.load(Ordering::SeqCst) {
+                Err("Inicio cancelado".into())
+            } else {
+                Ok(())
+            }
+        };
 
         let t = profile::tools()?;
         let adb_path = t.adb.clone();
@@ -548,38 +609,46 @@ impl VcamManager {
             .ok_or("Ruta de scrcpy no válida")?;
         // Decodificador en proceso con las DLL de FFmpeg que trae scrcpy.
         decoder::available(&scrcpy_dir)?;
+        check_cancel()?;
 
         // Ajustes de la UI -> configuración que este teléfono soporta (mismo
         // resolvedor que la cámara en ventana). Todo lo que va al comando
         // `adb shell` sale de aquí ya validado: nada de texto libre.
-        let prof = profile::resolve_for(&serial, &request, Target::Vcam).await;
+        let prof = profile::resolve_for(serial, request, Target::Vcam).await;
+        check_cancel()?;
         // 1 hilo = mínima latencia (sobra hasta 1080p: ~110 fps). En 1440p/4K,
         // 2 hilos (1 frame más de latencia) para ir holgado: un hilo da ~37 fps
         // en 4K H.265 en un Ryzen 5 5600G.
         let decode_threads = if prof.width.max(prof.height) > 1920 { 2 } else { 1 };
 
         let version = scrcpy_version(&t.scrcpy).await?;
+        check_cancel()?;
         let scid = format!("{:08x}", random_scid());
         let port = free_local_port()?;
         let server_local_str = t.server.to_string_lossy().to_string();
 
         // 1. Subir el servidor y abrir el túnel.
-        run_adb(&adb_path, &["-s", &serial, "push", &server_local_str, DEVICE_SERVER_PATH]).await?;
+        run_adb(&adb_path, &["-s", serial, "push", &server_local_str, DEVICE_SERVER_PATH]).await?;
+        check_cancel()?;
         let fwd_local = format!("tcp:{port}");
         let fwd_remote = format!("localabstract:scrcpy_{scid}");
-        run_adb(&adb_path, &["-s", &serial, "forward", &fwd_local, &fwd_remote]).await?;
+        run_adb(&adb_path, &["-s", serial, "forward", &fwd_local, &fwd_remote]).await?;
 
-        let remove_forward = {
+        let cleanup_fwd = || {
             let adb = adb_path.clone();
-            let serial = serial.clone();
+            let serial = serial.to_string();
             let fwd_local = fwd_local.clone();
-            move || async move {
+            async move {
                 let _ = run_adb(&adb, &["-s", &serial, "forward", "--remove", &fwd_local]).await;
             }
         };
 
+        if let Err(e) = check_cancel() {
+            cleanup_fwd().await;
+            return Err(e);
+        }
+
         // 2. Lanzar el servidor con el perfil exacto.
-        //    `send_dummy_byte=true` debe ir DESPUÉS de `raw_stream=true`.
         let mut cam_opts = match &prof.camera_id {
             Some(id) => format!("camera_id={id}"),
             None => format!("camera_facing={}", prof.facing),
@@ -616,10 +685,13 @@ impl VcamManager {
             codec_opts.push_str(&format!(" video_encoder={enc}"));
         }
         let server_cmd = format!(
-            "CLASSPATH={DEVICE_SERVER_PATH} app_process / com.genymobile.scrcpy.Server {version}              scid={scid} log_level=info tunnel_forward=true audio=false control=false cleanup=true              send_device_meta=false send_frame_meta=true send_stream_meta=false send_dummy_byte=true video_source=camera {cam_opts} {codec_opts}              video_codec_options=low-latency=1,max-bframes=0"
+            "CLASSPATH={DEVICE_SERVER_PATH} app_process / com.genymobile.scrcpy.Server {version} \
+             scid={scid} log_level=info tunnel_forward=true audio=false control=false cleanup=true \
+             send_device_meta=false send_frame_meta=true send_stream_meta=false send_dummy_byte=true video_source=camera {cam_opts} {codec_opts} \
+             video_codec_options=low-latency=1,max-bframes=0"
         );
 
-        let mut server = match no_window(Command::new(&adb_path).args(["-s", &serial, "shell", &server_cmd]))
+        let mut server = match no_window(Command::new(&adb_path).args(["-s", serial, "shell", &server_cmd]))
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
@@ -628,7 +700,7 @@ impl VcamManager {
         {
             Ok(c) => c,
             Err(e) => {
-                remove_forward().await;
+                cleanup_fwd().await;
                 return Err(format!("Error lanzando el servidor scrcpy: {e}"));
             }
         };
@@ -641,21 +713,21 @@ impl VcamManager {
         }
 
         // 3. Conectar al socket de vídeo.
-        let socket = match connect_tunnel(port, &mut server, &server_log).await {
+        let socket = match connect_tunnel(port, &mut server, &server_log, cancel).await {
             Ok(s) => s,
             Err(e) => {
                 let _ = server.kill().await;
-                remove_forward().await;
+                cleanup_fwd().await;
                 return Err(e);
             }
         };
 
         // 4. Decodificador (en proceso).
-        let mut dec = match decoder::Decoder::new(&scrcpy_dir, &prof.codec, decode_threads) {
+        let dec = match decoder::Decoder::new(&scrcpy_dir, &prof.codec, decode_threads) {
             Ok(d) => d,
             Err(e) => {
                 let _ = server.kill().await;
-                remove_forward().await;
+                cleanup_fwd().await;
                 return Err(e);
             }
         };
@@ -669,39 +741,122 @@ impl VcamManager {
             Ok(v) => v,
             Err(e) => {
                 let _ = server.kill().await;
-                remove_forward().await;
+                cleanup_fwd().await;
                 return Err(format!("Error preparando el socket de vídeo: {e}"));
             }
         };
 
         // 5. Memoria compartida DirectShow.
-        let mut sender = match UnityCaptureSender::new() {
+        let sender = match UnityCaptureSender::new() {
             Ok(s) => s,
             Err(e) => {
                 let _ = server.kill().await;
-                remove_forward().await;
+                cleanup_fwd().await;
                 return Err(e);
             }
         };
 
-        st.next_generation += 1;
-        let generation = st.next_generation;
-        let stop = Arc::new(Notify::new());
-        let quiet = Arc::new(AtomicBool::new(false));
-        let (done_tx, done_rx) = watch::channel(false);
-        st.session = Some(ActiveVcamSession {
-            generation,
-            serial: serial.clone(),
-            profile: prof.clone(),
-            request: request.clone(),
-            stop: stop.clone(),
-            quiet: quiet.clone(),
-            done: done_rx,
-        });
-        drop(st);
+        Ok(StartBundle {
+            prof,
+            adb_path,
+            fwd_local,
+            server,
+            server_log,
+            dec,
+            sock,
+            sock_ctl,
+            sender,
+        })
+    }
+
+    pub async fn start(
+        &self,
+        serial: String,
+        request: ProfileRequest,
+        app: AppHandle,
+    ) -> Result<ResolvedProfile, String> {
+        self.start_inner(serial, request, app, None).await
+    }
+
+    async fn start_inner(
+        &self,
+        serial: String,
+        request: ProfileRequest,
+        app: AppHandle,
+        keep_started_at: Option<u64>,
+    ) -> Result<ResolvedProfile, String> {
+        let cancel_start = Arc::new(AtomicBool::new(false));
+        {
+            let mut st = self.state.lock().await;
+            if st.session.is_some() || st.starting.is_some() {
+                return Err("Ya hay una sesión de Cámara Virtual en ejecución".into());
+            }
+            st.starting = Some(cancel_start.clone());
+            st.last_error = None;
+            self.sync_active(&st);
+        }
+
+        // Toda la fase lenta (ADB push/forward, túnel TCP, FFmpeg) corre sin
+        // retener el Mutex: vcam_get_status y vcam_stop responden al instante.
+        let mut bundle = match Self::start_setup(&serial, &request, &cancel_start).await {
+            Ok(b) => b,
+            Err(e) => {
+                let mut st = self.state.lock().await;
+                if st.starting.as_ref().is_some_and(|c| Arc::ptr_eq(c, &cancel_start)) {
+                    st.starting = None;
+                }
+                if !cancel_start.load(Ordering::SeqCst) {
+                    st.last_error = Some(e.clone());
+                }
+                self.sync_active(&st);
+                return Err(e);
+            }
+        };
+
+        let (generation, stop, quiet, done_tx) = {
+            let mut st = self.state.lock().await;
+            if st.starting.as_ref().is_some_and(|c| Arc::ptr_eq(c, &cancel_start)) {
+                st.starting = None;
+            }
+            if cancel_start.load(Ordering::SeqCst) {
+                self.sync_active(&st);
+                drop(st);
+                let _ = bundle.server.kill().await;
+                let _ = run_adb(&bundle.adb_path, &["-s", &serial, "forward", "--remove", &bundle.fwd_local]).await;
+                return Err("Inicio cancelado".into());
+            }
+
+            st.next_generation += 1;
+            let generation = st.next_generation;
+            let stop = Arc::new(Notify::new());
+            let quiet = Arc::new(AtomicBool::new(false));
+            let (done_tx, done_rx) = watch::channel(false);
+            st.session = Some(ActiveVcamSession {
+                generation,
+                serial: serial.clone(),
+                profile: bundle.prof.clone(),
+                request: request.clone(),
+                started_at: keep_started_at.unwrap_or_else(now_ms),
+                stop: stop.clone(),
+                quiet: quiet.clone(),
+                done: done_rx,
+            });
+            self.sync_active(&st);
+            (generation, stop, quiet, done_tx)
+        };
+
+        let prof = bundle.prof;
+        let adb_path = bundle.adb_path;
+        let fwd_local = bundle.fwd_local;
+        let mut server = bundle.server;
+        let server_log = bundle.server_log;
+        let mut dec = bundle.dec;
+        let sock = bundle.sock;
+        let sock_ctl = bundle.sock_ctl;
+        let mut sender = bundle.sender;
 
         // 6. Supervisor: bombea datos y limpia todo cuando algo termina.
-        let state = self.state.clone();
+        let mgr = self.clone();
         let started = Instant::now();
         tokio::spawn(async move {
             // Hilo dedicado: socket -> decodificar -> RGBA -> memoria Unity.
@@ -761,33 +916,41 @@ impl VcamManager {
                 let _ = tokio::time::timeout(Duration::from_secs(3), &mut worker).await;
             }
             let _ = server.kill().await;
-            remove_forward().await;
+            let _ = run_adb(&adb_path, &["-s", &serial, "forward", "--remove", &fwd_local]).await;
 
-            {
-                let mut st = state.lock().await;
+            let will_reconnect = !quiet.load(Ordering::SeqCst)
+                && error
+                    .as_ref()
+                    .is_some_and(|err| started.elapsed() > RECONNECT_MIN_UPTIME && !err.contains("Camera disconnected"));
+
+            let reconnect_cancel = {
+                let mut st = mgr.state.lock().await;
                 if st.session.as_ref().map(|s| s.generation) == Some(generation) {
                     st.session = None;
                 }
                 st.last_error = error.clone();
-            }
+                let rc = if will_reconnect {
+                    let cancel = Arc::new(AtomicBool::new(false));
+                    st.reconnecting = Some(cancel.clone());
+                    Some(cancel)
+                } else {
+                    None
+                };
+                mgr.sync_active(&st);
+                rc
+            };
             let _ = done_tx.send(true);
 
             if !quiet.load(Ordering::SeqCst) {
                 // Corte inesperado tras funcionar un rato (cable, cargador,
                 // Wi-Fi): reconectar solo en vez de dejar la cámara caída.
-                match error {
-                    Some(err)
-                        if started.elapsed() > RECONNECT_MIN_UPTIME
-                            && !err.contains("Camera disconnected") =>
-                    {
-                        schedule_reconnect(state, serial, request, app, err);
-                    }
-                    _ => {
-                        let _ = app.emit(
-                            "vcam:stopped",
-                            serde_json::json!({ "serial": serial, "error": error }),
-                        );
-                    }
+                if let (Some(err), Some(cancel)) = (error.clone(), reconnect_cancel) {
+                    schedule_reconnect(mgr, serial, request, app, err, cancel);
+                } else {
+                    let _ = app.emit(
+                        "vcam:stopped",
+                        serde_json::json!({ "serial": serial, "error": error }),
+                    );
                 }
             }
         });
@@ -836,18 +999,18 @@ impl VcamManager {
         throttle: u8,
         app: AppHandle,
     ) -> Result<ResolvedProfile, String> {
-        let (mut request, mut done) = {
+        let (mut request, mut done, started_at) = {
             let mut st = self.state.lock().await;
             let Some(sess) = st.session.take_if(|s| s.serial == serial) else {
                 return Err("No hay cámara virtual activa en ese teléfono".into());
             };
             sess.quiet.store(true, Ordering::SeqCst);
             sess.stop.notify_one();
-            (new_request.unwrap_or(sess.request), sess.done)
+            (new_request.unwrap_or(sess.request), sess.done, sess.started_at)
         };
         let _ = tokio::time::timeout(Duration::from_secs(6), done.wait_for(|d| *d)).await;
         request.throttle = Some(throttle);
-        match self.start(serial.to_string(), request, app.clone()).await {
+        match self.start_inner(serial.to_string(), request, app.clone(), Some(started_at)).await {
             Ok(p) => Ok(p),
             Err(e) => {
                 let _ = app.emit("vcam:stopped", serde_json::json!({ "serial": serial, "error": e }));
@@ -858,6 +1021,9 @@ impl VcamManager {
 
     pub async fn stop(&self) -> Result<(), String> {
         let mut st = self.state.lock().await;
+        if let Some(cancel) = st.starting.take() {
+            cancel.store(true, Ordering::SeqCst);
+        }
         if let Some(cancel) = st.reconnecting.take() {
             cancel.store(true, Ordering::SeqCst);
         }
@@ -865,7 +1031,32 @@ impl VcamManager {
             // notify_one guarda el permiso aunque el supervisor aún no esté esperando.
             sess.stop.notify_one();
         }
+        self.sync_active(&st);
         Ok(())
+    }
+
+    /// Detiene cualquier sesión o reconexión en curso y espera brevemente a que
+    /// el supervisor cierre el servidor y limpie el `adb forward` antes de salir.
+    pub async fn stop_and_wait(&self, max_wait: Duration) {
+        let done = {
+            let mut st = self.state.lock().await;
+            if let Some(cancel) = st.starting.take() {
+                cancel.store(true, Ordering::SeqCst);
+            }
+            if let Some(cancel) = st.reconnecting.take() {
+                cancel.store(true, Ordering::SeqCst);
+            }
+            let done = st.session.take().map(|sess| {
+                sess.quiet.store(true, Ordering::SeqCst);
+                sess.stop.notify_one();
+                sess.done
+            });
+            self.sync_active(&st);
+            done
+        };
+        if let Some(mut rx) = done {
+            let _ = tokio::time::timeout(max_wait, rx.wait_for(|d| *d)).await;
+        }
     }
 
     /// Registra (o repara) el driver "Unity Video Capture" de 64 y 32 bits con

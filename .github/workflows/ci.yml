@@ -1,0 +1,41 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  check:
+    runs-on: windows-latest
+    defaults:
+      run:
+        shell: pwsh
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 20
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: src-tauri -> target
+
+      - name: Verificar sintaxis y sincronización de la UI
+        run: |
+          node --check renderer.js
+          node --check tauri-bridge.js
+          node scripts/sync-ui.js
+
+      - name: Tests unitarios (Rust)
+        working-directory: src-tauri
+        run: cargo test --lib
+
+      - name: Clippy (Rust)
+        working-directory: src-tauri
+        run: cargo clippy --all-targets -- -D warnings

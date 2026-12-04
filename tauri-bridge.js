@@ -94,8 +94,16 @@
     onVcamStats:       (cb)              => listenEvent('vcam:stats', cb),
     onVcamStopped:     (cb)              => listenEvent('vcam:stopped', cb),
     onDeviceHealth:    (cb)              => listenEvent('device:health', cb),
-    onReconnecting:    (cb)              => { listenEvent('scrcpy:reconnecting', (d) => cb({ ...d, kind: 'window' })); listenEvent('vcam:reconnecting', (d) => cb({ ...d, kind: 'vcam' })); },
-    onReconnected:     (cb)              => { listenEvent('scrcpy:reconnected', (d) => cb({ ...d, kind: 'window' })); listenEvent('vcam:reconnected', (d) => cb({ ...d, kind: 'vcam' })); },
+    onReconnecting:    (cb)              => {
+      const u1 = listenEvent('scrcpy:reconnecting', (d) => cb({ ...d, kind: 'window' }));
+      const u2 = listenEvent('vcam:reconnecting', (d) => cb({ ...d, kind: 'vcam' }));
+      return () => { u1(); u2(); };
+    },
+    onReconnected:     (cb)              => {
+      const u1 = listenEvent('scrcpy:reconnected', (d) => cb({ ...d, kind: 'window' }));
+      const u2 = listenEvent('vcam:reconnected', (d) => cb({ ...d, kind: 'vcam' }));
+      return () => { u1(); u2(); };
+    },
     onDeviceThrottle:  (cb)              => listenEvent('device:throttle', cb),
     onDeviceAlert:     (cb)              => listenEvent('device:alert', cb),
   };

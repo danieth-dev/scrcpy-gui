@@ -1,6 +1,7 @@
 use std::collections::{HashMap, HashSet};
 use std::process::Stdio;
-use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 use regex::Regex;
 use serde::{Deserialize, Serialize};
@@ -170,12 +171,19 @@ struct SessionControl {
     options: ScrcpyOptions,
 }
 
+fn re_texture() -> &'static Regex {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| Regex::new(r"(?i)INFO:\s*Texture:\s*(\d+)x(\d+)").unwrap())
+}
+
 #[derive(Clone, Default)]
 pub struct ScrcpyManager {
     sessions: Arc<Mutex<HashMap<String, SessionControl>>>,
     generation_counter: Arc<Mutex<u64>>,
     /// Teléfonos con reconexión automática en curso (stop() la cancela).
     reconnecting: Arc<Mutex<HashSet<String>>>,
+    /// Indicador libre de bloqueos: hay sesiones activas o reconectando.
+    active: Arc<AtomicBool>,
 }
 
 impl ScrcpyManager {
@@ -183,12 +191,14 @@ impl ScrcpyManager {
         Self::default()
     }
 
+    async fn sync_active(&self) {
+        let has_sessions = !self.sessions.lock().await.is_empty();
+        let has_reconnecting = !self.reconnecting.lock().await.is_empty();
+        self.active.store(has_sessions || has_reconnecting, Ordering::SeqCst);
+    }
+
     pub fn has_active_sessions(&self) -> bool {
-        if let Ok(lock) = self.sessions.try_lock() {
-            !lock.is_empty()
-        } else {
-            false
-        }
+        self.active.load(Ordering::SeqCst)
     }
 
     pub async fn get_sessions(&self) -> Vec<String> {
@@ -223,20 +233,42 @@ impl ScrcpyManager {
 
     pub async fn stop(&self, serial: &str) {
         self.reconnecting.lock().await.remove(serial);
-        let mut lock = self.sessions.lock().await;
-        if let Some(mut session) = lock.remove(serial) {
-            let _ = session.child.kill().await;
+        {
+            let mut lock = self.sessions.lock().await;
+            if let Some(mut session) = lock.remove(serial) {
+                let _ = session.child.kill().await;
+            }
         }
+        self.sync_active().await;
     }
 
     pub async fn stop_all(&self) {
-        let mut lock = self.sessions.lock().await;
-        for (_, mut session) in lock.drain() {
-            let _ = session.child.kill().await;
+        self.reconnecting.lock().await.clear();
+        {
+            let mut lock = self.sessions.lock().await;
+            for (_, mut session) in lock.drain() {
+                let _ = session.child.kill().await;
+            }
         }
+        self.active.store(false, Ordering::SeqCst);
     }
 
     pub async fn launch(
+        &self,
+        app: AppHandle,
+        serial: String,
+        options: ScrcpyOptions,
+    ) -> LaunchResult {
+        if !is_valid_serial(&serial) {
+            return LaunchResult { profile: None, screen_profile: None, ok: false, pid: None, error: Some("Serial no válido".into()) };
+        }
+
+        // Detener sesión previa para el mismo serial
+        self.stop(&serial).await;
+        self.launch_inner(app, serial, options).await
+    }
+
+    async fn launch_inner(
         &self,
         app: AppHandle,
         serial: String,
@@ -256,9 +288,6 @@ impl ScrcpyManager {
                 error: Some("scrcpy.exe no encontrado en vendor/scrcpy/ ni en PATH".into()),
             },
         };
-
-        // Detener sesión previa para el mismo serial
-        self.stop(&serial).await;
 
         // Si es Wi-Fi por IP:puerto y quedó offline, reconectar
         if is_ip_serial(&serial) {
@@ -346,13 +375,13 @@ impl ScrcpyManager {
         args.push("--video-buffer=0".to_string());
         args.push("--video-codec-options=low-latency=1,max-bframes=0".to_string());
 
-        if !camera_only {
-            if let Some(ref o) = options.orientation {
-                if o != "0" && !o.is_empty() {
-                    args.push("--orientation".to_string());
-                    args.push(o.clone());
-                }
-            }
+        if !camera_only
+            && let Some(ref o) = options.orientation
+            && o != "0"
+            && !o.is_empty()
+        {
+            args.push("--orientation".to_string());
+            args.push(o.clone());
         }
 
         let generation = {
@@ -400,7 +429,7 @@ impl ScrcpyManager {
             let buf_c = log_buffer.clone();
             tokio::spawn(async move {
                 let mut reader = BufReader::new(out).lines();
-                let re_tex = Regex::new(r"(?i)INFO:\s*Texture:\s*(\d+)x(\d+)").unwrap();
+                let re_tex = re_texture();
                 while let Ok(Some(line)) = reader.next_line().await {
                     {
                         let mut b = buf_c.lock().await;
@@ -445,9 +474,10 @@ impl ScrcpyManager {
                 options: options_for_session,
             });
         }
+        self.active.store(true, Ordering::SeqCst);
 
         // Tarea de monitoreo de salida del proceso
-        let sessions_ref = self.sessions.clone();
+        let mgr_for_monitor = self.clone();
         let serial_for_monitor = serial.clone();
         let app_for_monitor = app.clone();
         let log_for_monitor = log_buffer.clone();
@@ -455,7 +485,7 @@ impl ScrcpyManager {
         tokio::spawn(async move {
             loop {
                 tokio::time::sleep(Duration::from_millis(250)).await;
-                let mut lock = sessions_ref.lock().await;
+                let mut lock = mgr_for_monitor.sessions.lock().await;
                 if let Some(session) = lock.get_mut(&serial_for_monitor) {
                     if session.generation != generation {
                         return; // Reemplazado por otra sesión
@@ -477,19 +507,21 @@ impl ScrcpyManager {
                             if run_time > Duration::from_secs(5)
                                 && lower.contains("device disconnected")
                                 && !lower.contains("camera disconnected")
+                                && let Some(sess) = removed
                             {
-                                if let Some(sess) = removed {
-                                    schedule_reconnect(app_for_monitor, serial_for_monitor, sess.options, log);
-                                    return;
-                                }
+                                mgr_for_monitor.reconnecting.lock().await.insert(serial_for_monitor.clone());
+                                mgr_for_monitor.sync_active().await;
+                                schedule_reconnect(app_for_monitor, serial_for_monitor, sess.options, log);
+                                return;
                             }
+                            mgr_for_monitor.sync_active().await;
                             let early_fail = run_time < Duration::from_millis(2500);
 
-                            let looks_err = log.to_lowercase().contains("error")
-                                || log.to_lowercase().contains("failed")
-                                || log.to_lowercase().contains("exception")
-                                || log.to_lowercase().contains("unable")
-                                || log.to_lowercase().contains("denied");
+                            let looks_err = lower.contains("error")
+                                || lower.contains("failed")
+                                || lower.contains("exception")
+                                || lower.contains("unable")
+                                || lower.contains("denied");
 
                             let error = if early_fail && (code != Some(0) || looks_err || !log.trim().is_empty()) {
                                 Some(if log.trim().is_empty() {
@@ -514,6 +546,8 @@ impl ScrcpyManager {
                         Ok(None) => {}
                         Err(_) => {
                             lock.remove(&serial_for_monitor);
+                            drop(lock);
+                            mgr_for_monitor.sync_active().await;
                             return;
                         }
                     }
@@ -525,28 +559,38 @@ impl ScrcpyManager {
 
         // Verificación de early-fail (900ms)
         tokio::time::sleep(Duration::from_millis(900)).await;
-        {
+        let early_exit_code = {
             let mut sessions = self.sessions.lock().await;
             if let Some(session) = sessions.get_mut(&serial) {
                 if session.generation == generation {
                     if let Ok(Some(status)) = session.child.try_wait() {
                         let code = status.code().unwrap_or(-1);
                         sessions.remove(&serial);
-                        let log = log_buffer.lock().await.clone();
-                        return LaunchResult {
-                            profile: None,
-                            screen_profile: None,
-                            ok: false,
-                            pid: None,
-                            error: Some(if log.trim().is_empty() {
-                                format!("scrcpy salió de inmediato (código {code})")
-                            } else {
-                                log.trim().to_string()
-                            }),
-                        };
+                        Some(code)
+                    } else {
+                        None
                     }
+                } else {
+                    None
                 }
+            } else {
+                None
             }
+        };
+        if let Some(code) = early_exit_code {
+            self.sync_active().await;
+            let log = log_buffer.lock().await.clone();
+            return LaunchResult {
+                profile: None,
+                screen_profile: None,
+                ok: false,
+                pid: None,
+                error: Some(if log.trim().is_empty() {
+                    format!("scrcpy salió de inmediato (código {code})")
+                } else {
+                    log.trim().to_string()
+                }),
+            };
         }
 
         LaunchResult {
@@ -574,6 +618,7 @@ async fn reconnect_task(app: AppHandle, serial: String, options: ScrcpyOptions, 
     use tauri::Manager;
     let mgr = app.state::<ScrcpyManager>().inner().clone();
     mgr.reconnecting.lock().await.insert(serial.clone());
+    mgr.sync_active().await;
     let still_wanted = |mgr: ScrcpyManager, serial: String| async move {
         mgr.reconnecting.lock().await.contains(&serial)
     };
@@ -600,9 +645,13 @@ async fn reconnect_task(app: AppHandle, serial: String, options: ScrcpyOptions, 
         }
         if online {
             tokio::time::sleep(Duration::from_secs(1)).await;
-            let res = mgr.launch(app.clone(), serial.clone(), options.clone()).await;
+            if !still_wanted(mgr.clone(), serial.clone()).await {
+                return;
+            }
+            let res = mgr.launch_inner(app.clone(), serial.clone(), options.clone()).await;
             if res.ok {
                 mgr.reconnecting.lock().await.remove(&serial);
+                mgr.sync_active().await;
                 let _ = app.emit(
                     "scrcpy:reconnected",
                     serde_json::json!({ "serial": serial, "pid": res.pid, "profile": res.profile }),
@@ -621,6 +670,7 @@ async fn reconnect_task(app: AppHandle, serial: String, options: ScrcpyOptions, 
     }
 
     mgr.reconnecting.lock().await.remove(&serial);
+    mgr.sync_active().await;
     let _ = app.emit(
         "scrcpy:stopped",
         StoppedEvent {

@@ -52,16 +52,16 @@ pub fn resolve_tool(subdir: &str, exe_name: &str) -> Option<PathBuf> {
     let mut candidates = Vec::new();
 
     // 1. Relativo al ejecutable actual y sus directorios superiores (ancestros)
-    if let Ok(exe) = std::env::current_exe() {
-        if let Some(dir) = exe.parent() {
-            for ancestor in dir.ancestors().take(6) {
-                candidates.push(ancestor.join("vendor").join(subdir).join(exe_name));
-                candidates.push(ancestor.join("gui").join("vendor").join(subdir).join(exe_name));
-                candidates.push(ancestor.join("resources").join(subdir).join(exe_name));
-                candidates.push(ancestor.join("resources").join("vendor").join(subdir).join(exe_name));
-                candidates.push(ancestor.join(subdir).join(exe_name));
-                candidates.push(ancestor.join(exe_name));
-            }
+    if let Ok(exe) = std::env::current_exe()
+        && let Some(dir) = exe.parent()
+    {
+        for ancestor in dir.ancestors().take(6) {
+            candidates.push(ancestor.join("vendor").join(subdir).join(exe_name));
+            candidates.push(ancestor.join("gui").join("vendor").join(subdir).join(exe_name));
+            candidates.push(ancestor.join("resources").join(subdir).join(exe_name));
+            candidates.push(ancestor.join("resources").join("vendor").join(subdir).join(exe_name));
+            candidates.push(ancestor.join(subdir).join(exe_name));
+            candidates.push(ancestor.join(exe_name));
         }
     }
 
@@ -273,29 +273,27 @@ mod tests {
     use super::*;
 
     #[test]
-    fn test_tools_status() {
-        println!("current_exe: {:?}", std::env::current_exe());
-        println!("current_dir: {:?}", std::env::current_dir());
+    fn test_tools_status_when_vendored() {
+        let vendored = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("..")
+            .join("vendor")
+            .join("scrcpy")
+            .join("scrcpy.exe");
+        if !vendored.is_file() {
+            // En CI o clones limpios vendor/scrcpy está vacío por .gitignore.
+            return;
+        }
         let status = get_tools_status();
-        println!("Tools status: {:?}", status);
         assert!(status.scrcpy, "scrcpy must be found: {:?}", status.scrcpy_path);
         assert!(status.adb, "adb must be found: {:?}", status.adb_path);
     }
 
-
     #[test]
-    fn test_when_cwd_is_elsewhere() {
-        let exe = PathBuf::from(r"C:\Users\Usuario\Downloads\scrcpy-master\gui\src-tauri\target\release\scrcpy-gui.exe");
-        let dir = exe.parent().unwrap();
-        for (i, a) in dir.ancestors().take(6).enumerate() {
-            println!("ancestor {}: {:?}", i, a);
-            let c1 = a.join("vendor").join("scrcpy").join("scrcpy.exe");
-            let c2 = a.join("gui").join("vendor").join("scrcpy").join("scrcpy.exe");
-            println!("  c1: {:?} -> {}", c1, c1.is_file());
-            println!("  c2: {:?} -> {}", c2, c2.is_file());
-        }
+    fn compares_semver_versions() {
+        assert!(cmp_semver("2.0.1", "2.0.0") > 0);
+        assert!(cmp_semver("v2.1.0", "2.0.9") > 0);
+        assert_eq!(cmp_semver("v2.0.0", "2.0.0"), 0);
+        assert!(cmp_semver("1.9.9", "2.0.0") < 0);
     }
-
-
 }
 

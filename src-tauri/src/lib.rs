@@ -7,13 +7,43 @@ pub mod scrcpy;
 pub mod tools;
 pub mod vcam;
 
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::Duration;
+
 use tauri::menu::{Menu, MenuItem};
 use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
-use tauri::Manager;
+use tauri::{AppHandle, Manager};
 
 use crate::commands::*;
 use crate::scrcpy::ScrcpyManager;
 use crate::vcam::VcamManager;
+
+/// Indica si hay alguna sesión de ventana, cámara virtual o reconexión activa.
+pub fn has_active_work(app: &AppHandle) -> bool {
+    app.state::<ScrcpyManager>().has_active_sessions()
+        || app.state::<VcamManager>().has_active_session()
+}
+
+/// Cierra de forma limpia todas las sesiones de scrcpy y la cámara virtual
+/// (matando procesos hijos y eliminando túneles `adb forward`) antes de salir.
+pub fn graceful_exit(app: AppHandle) {
+    static EXITING: AtomicBool = AtomicBool::new(false);
+    if EXITING.swap(true, Ordering::SeqCst) {
+        return;
+    }
+    if let Some(window) = app.get_webview_window("main") {
+        let _ = window.hide();
+    }
+    tauri::async_runtime::spawn(async move {
+        let scrcpy = app.state::<ScrcpyManager>().inner().clone();
+        let vcam = app.state::<VcamManager>().inner().clone();
+        tokio::join!(
+            scrcpy.stop_all(),
+            vcam.stop_and_wait(Duration::from_secs(2)),
+        );
+        app.exit(0);
+    });
+}
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
@@ -21,6 +51,13 @@ pub fn run() {
     let vcam_manager = VcamManager::new();
 
     tauri::Builder::default()
+        .plugin(tauri_plugin_single_instance::init(|app, _args, _cwd| {
+            if let Some(window) = app.get_webview_window("main") {
+                let _ = window.show();
+                let _ = window.unminimize();
+                let _ = window.set_focus();
+            }
+        }))
         .manage(scrcpy_manager)
         .manage(vcam_manager)
         .manage(crate::health::HealthMonitor::new())
@@ -53,11 +90,12 @@ pub fn run() {
                     "show" => {
                         if let Some(window) = app.get_webview_window("main") {
                             let _ = window.show();
+                            let _ = window.unminimize();
                             let _ = window.set_focus();
                         }
                     }
                     "quit" => {
-                        app.exit(0);
+                        graceful_exit(app.clone());
                     }
                     _ => {}
                 })
@@ -69,14 +107,15 @@ pub fn run() {
                     } = event
                     {
                         let app = tray.app_handle();
-                        if let Some(window) = app.get_webview_window("main") {
-                            if let Ok(visible) = window.is_visible() {
-                                if visible {
-                                    let _ = window.hide();
-                                } else {
-                                    let _ = window.show();
-                                    let _ = window.set_focus();
-                                }
+                        if let Some(window) = app.get_webview_window("main")
+                            && let Ok(visible) = window.is_visible()
+                        {
+                            if visible {
+                                let _ = window.hide();
+                            } else {
+                                let _ = window.show();
+                                let _ = window.unminimize();
+                                let _ = window.set_focus();
                             }
                         }
                     }
@@ -97,10 +136,11 @@ pub fn run() {
         .on_window_event(|window, event| {
             if let tauri::WindowEvent::CloseRequested { api, .. } = event {
                 let app = window.app_handle();
-                let scrcpy_manager = app.state::<ScrcpyManager>();
-                if scrcpy_manager.has_active_sessions() {
-                    api.prevent_close();
+                api.prevent_close();
+                if has_active_work(app) {
                     let _ = window.hide();
+                } else {
+                    graceful_exit(app.clone());
                 }
             }
         })

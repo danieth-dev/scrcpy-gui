@@ -4,8 +4,6 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>scrcpy GUI</title>
-  <link rel="preconnect" href="https://fonts.googleapis.com">
-  <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&display=swap" rel="stylesheet">
   <link rel="stylesheet" href="style.css">
 </head>
 <body>
@@ -46,9 +44,9 @@
         <span class="led"></span><span id="toolStatusText">Comprobando…</span>
       </div>
       <div class="winctl">
-        <button id="btnMin" aria-label="Minimizar a la bandeja"><svg class="ico"><use href="#i-min"/></svg></button>
+        <button id="btnMin" aria-label="Minimizar"><svg class="ico"><use href="#i-min"/></svg></button>
         <button id="btnMax" aria-label="Maximizar"><svg class="ico"><use href="#i-max"/></svg></button>
-        <button class="close" id="btnClose" aria-label="Cerrar a la bandeja"><svg class="ico"><use href="#i-x"/></svg></button>
+        <button class="close" id="btnClose" aria-label="Cerrar"><svg class="ico"><use href="#i-x"/></svg></button>
       </div>
     </header>
 
@@ -60,7 +58,7 @@
       <button class="nav" data-view="settings"><svg class="ico"><use href="#i-sliders"/></svg>Ajustes</button>
       <div class="rail-foot">
         <button class="btn" id="btnRescan"><svg class="ico"><use href="#i-refresh"/></svg>Buscar teléfonos</button>
-        <span class="ver mono" id="appVersion">v2.0.0</span>
+        <span class="ver mono" id="appVersion">v2.0.1</span>
       </div>
     </nav>
 
@@ -247,7 +245,7 @@
           <div class="preset">
             <input type="radio" name="preset" id="p4" value="games" data-cam-res="720" data-cam-fps="30" data-scr-res="720" data-scr-fps="120" data-br="16">
             <label for="p4">
-              <svg class="ico"><use href="#i-vcam"/></svg>
+              <svg class="ico"><use href="#i-gamepad"/></svg>
               <b>Juegos</b>
               <small>Pantalla lo más fluida posible</small>
               <span class="spec mono">Pantalla 720p · máx. fps</span>
@@ -387,7 +385,7 @@
         <div class="panel about">
 
           <h3 style="flex-basis:100%">Acerca de</h3>
-          <p>scrcpy GUI versión <span id="aboutVersion">2.0.0</span> (Rust + Tauri v2). Pulsa «Buscar actualizaciones» para ver si hay una versión nueva.</p>
+          <p>scrcpy GUI versión <span id="aboutVersion">2.0.1</span> (Rust + Tauri v2). Pulsa «Buscar actualizaciones» para ver si hay una versión nueva.</p>
           <button class="btn" id="btnCheckUpdates">Buscar actualizaciones</button>
           <button class="btn btn-ghost" id="btnOpenGithub">Ver versiones en GitHub</button>
           <span class="legal">Interfaz independiente, no oficial, basada en scrcpy de Genymobile (Apache-2.0). Incluye Unity Capture (MIT); las licencias están en THIRD_PARTY_LICENSES.md, en la carpeta de instalación.</span>
@@ -400,30 +398,40 @@
   </div>
 
   <!-- Modal de Opciones de Dispositivo -->
-  <div class="modal-overlay" id="deviceModal">
-    <div class="modal" role="dialog" aria-modal="true">
-      <div class="modal-head">
-        <h3 id="modalDeviceTitle">Dispositivo</h3>
-        <button class="btn btn-icon btn-ghost" id="modalClose" aria-label="Cerrar"><svg class="ico"><use href="#i-x"/></svg></button>
-      </div>
-      <div id="modalDeviceInfo"></div>
-      <div class="modal-actions">
-        <button class="btn btn-primary" id="modalLaunch">
-          <svg class="ico"><use href="#i-monitor"/></svg><span>Ver pantalla</span>
-        </button>
-        <button class="btn" id="modalCamera">
-          <svg class="ico"><use href="#i-camera"/></svg><span>Cámara en ventana</span>
-        </button>
-        <button class="btn" id="modalVirtualCamera">
-          <svg class="ico"><use href="#i-vcam"/></svg><span>Cámara Virtual (OBS / DirectShow)</span>
-        </button>
-
-        <button class="btn btn-danger" id="modalDisconnect">
-          <svg class="ico"><use href="#i-unplug"/></svg><span>Desconectar</span>
-        </button>
-      </div>
+  <dialog class="modal" id="deviceModal" closedby="any" aria-labelledby="modalDeviceTitle">
+    <div class="modal-head">
+      <h2 id="modalDeviceTitle">Dispositivo</h2>
+      <button type="button" class="btn btn-icon btn-ghost" id="modalClose" aria-label="Cerrar"><svg class="ico"><use href="#i-x"/></svg></button>
     </div>
-  </div>
+    <div id="modalDeviceInfo"></div>
+    <div class="modal-actions">
+      <button type="button" class="btn btn-primary" id="modalLaunch" autofocus>
+        <svg class="ico"><use href="#i-monitor"/></svg><span>Ver pantalla</span>
+      </button>
+      <button type="button" class="btn" id="modalCamera">
+        <svg class="ico"><use href="#i-camera"/></svg><span>Cámara en ventana</span>
+      </button>
+      <button type="button" class="btn" id="modalVirtualCamera">
+        <svg class="ico"><use href="#i-vcam"/></svg><span id="modalVirtualCameraLabel">Cámara virtual</span>
+      </button>
+      <button type="button" class="btn btn-danger" id="modalDisconnect">
+        <svg class="ico"><use href="#i-unplug"/></svg><span>Desconectar</span>
+      </button>
+    </div>
+  </dialog>
+
+  <!-- Diálogo de Confirmación -->
+  <dialog class="modal" id="confirmDialog" closedby="any" aria-labelledby="confirmTitle">
+    <div class="modal-head">
+      <h2 id="confirmTitle">Confirmar</h2>
+      <button type="button" class="btn btn-icon btn-ghost" id="confirmClose" aria-label="Cerrar"><svg class="ico"><use href="#i-x"/></svg></button>
+    </div>
+    <p class="desc" id="confirmMessage"></p>
+    <form method="dialog" class="modal-footer">
+      <button type="submit" class="btn btn-ghost" value="cancel" autofocus>Cancelar</button>
+      <button type="submit" class="btn btn-primary" value="ok" id="confirmOkBtn">Continuar</button>
+    </form>
+  </dialog>
 
   <!-- Contenedor de Notificaciones Toast -->
   <div class="toast-container" id="toastContainer"></div>

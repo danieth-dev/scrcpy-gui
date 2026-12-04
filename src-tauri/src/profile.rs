@@ -77,10 +77,10 @@ pub async fn wait_for_device(adb: &Path, serial: &str, timeout: Duration) -> boo
         if is_ip {
             let _ = run_adb(adb, &["connect", serial]).await;
         }
-        if let Ok(state) = run_adb(adb, &["-s", serial, "get-state"]).await {
-            if state.trim() == "device" {
-                return true;
-            }
+        if let Ok(state) = run_adb(adb, &["-s", serial, "get-state"]).await
+            && state.trim() == "device"
+        {
+            return true;
         }
         tokio::time::sleep(Duration::from_millis(800)).await;
     }
@@ -570,7 +570,6 @@ pub fn resolve(caps: Option<&DeviceCaps>, req: &ProfileRequest, target: Target) 
     //    SM-A556E: "Camera disconnected" con H.264 y H.265, 120 y 240 fps).
     //    Fiabilidad primero: se queda en el máximo de fps normales.
     let high_speed = false;
-    let size: Option<(u32, u32)> = None;
     let mut fps = 0u32;
     let normal_max = cam.fps.iter().copied().max().unwrap_or(30);
     if is_max {
@@ -584,7 +583,7 @@ pub fn resolve(caps: Option<&DeviceCaps>, req: &ProfileRequest, target: Target) 
     }
 
     // 3. Tamaño normal
-    let size = size.unwrap_or_else(|| {
+    let size = {
         // Tope 4K UHD en ambos modos: por encima (p. ej. 4080x2296) muchos
         // codificadores hardware fallan al arrancar; y la cámara virtual no
         // admite más.
@@ -609,7 +608,7 @@ pub fn resolve(caps: Option<&DeviceCaps>, req: &ProfileRequest, target: Target) 
             ));
         }
         pick
-    });
+    };
 
     // 4. fps normales
     if !high_speed {
@@ -654,11 +653,11 @@ pub fn resolve(caps: Option<&DeviceCaps>, req: &ProfileRequest, target: Target) 
 
     // 6. Zoom / linterna
     let mut zoom = want_zoom;
-    if let Some(max) = cam.zoom_max {
-        if zoom > max {
-            notes.push(format!("Zoom máximo de esta cámara: {max}×"));
-            zoom = max;
-        }
+    if let Some(max) = cam.zoom_max
+        && zoom > max
+    {
+        notes.push(format!("Zoom máximo de esta cámara: {max}×"));
+        zoom = max;
     }
     let mut torch = req.torch.unwrap_or(false);
     if torch && cam.facing != "back" {
@@ -735,7 +734,7 @@ pub fn camera_options(caps: &DeviceCaps) -> Vec<CameraOption> {
             .sizes
             .iter()
             .copied()
-            .filter(|&(w, h)| is_16_9(w, h) && w <= 3840 && h <= 2160 && h >= 360)
+            .filter(|&(w, h)| is_16_9(w, h) && w <= 3840 && (360..=2160).contains(&h))
             .collect();
         sizes.sort_by_key(|&(w, h)| std::cmp::Reverse(w as u64 * h as u64));
         sizes.dedup_by_key(|s| s.1);

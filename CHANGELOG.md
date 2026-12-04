@@ -4,10 +4,23 @@ Todos los cambios notables de **scrcpy GUI** se documentan aquí.
 Formato basado en [Keep a Changelog](https://keepachangelog.com/es-ES/1.1.0/).
 Versionado: [SemVer](https://semver.org/lang/es/).
 
-## [Sin publicar]
+## [2.0.1] — 2026-12-03
+
+### Añadido
+- **Bloqueo de instancia única:** volver a abrir el acceso directo mientras la app está en la bandeja del sistema restaura y enfoca la ventana existente en lugar de lanzar una segunda instancia.
+- **CI en GitHub Actions:** verificación automática de sintaxis JS, `cargo test` y `cargo clippy` en cada push y pull request.
 
 ### Corregido
+- **Cierre a la bandeja con cámara virtual:** cerrar la ventana mientras solo la cámara virtual está activa ahora la oculta en la bandeja en lugar de cerrar la app y cortar la webcam. Salir desde la bandeja detiene de forma limpia scrcpy y la cámara virtual (incluidos los túneles `adb forward`).
+- **Control completo de la cámara virtual en la UI:** aparece en la pestaña **En uso** con su contador y cronómetro en vivo, el botón rojo **Detener** de la tarjeta la para correctamente, y **Detener todo** y **Desconectar** también la detienen.
+- **Restablecer ajustes:** ahora actualiza inmediatamente la vista previa del perfil y aplica los cambios a las sesiones abiertas.
+- **Inicio no bloqueante de la cámara virtual:** el arranque de la cámara virtual ya no retiene el bloqueo de estado durante la conexión ADB/TCP, por lo que cancelar o consultar estado responde al instante.
 - **Panel de la cámara virtual:** ahora deja claro que el driver ya viene instalado con la app. El estado «Instalado» sale en verde (antes usaba un color que no existía), el botón pasa a ser «Reparar driver» como acción secundaria y conserva su icono. Si falta el driver de 32 bits, el panel muestra «Incompleto».
+- **Modales, iconos y textos:** el modal de dispositivo y la confirmación del driver usan `<dialog>` nativo (cierre con `Esc`, gestión de foco y clic fuera); el perfil **Juegos** usa su icono de mando (`#i-gamepad`) y se quitaron las etiquetas residuales de OBS.
+
+### Seguridad y rendimiento
+- **CSP estricta y funcionamiento 100 % offline:** activada la política de seguridad de contenidos en Tauri y eliminada la carga externa de Google Fonts al arrancar.
+- **Menor carga en segundo plano:** el sondeo de dispositivos agrupa la lectura en un único `adb shell` por teléfono con caché de propiedades fijas y expresiones regulares compiladas una sola vez; las actualizaciones de fps y temperatura se pintan en sitio sin reconstruir las tarjetas ni perder el foco.
 
 ## [2.0.0] — 2026-11-27
 

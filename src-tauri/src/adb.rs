@@ -1,5 +1,6 @@
 use std::collections::{HashMap, HashSet};
 use std::process::Stdio;
+use std::sync::{Mutex, OnceLock};
 use std::time::Duration;
 use regex::Regex;
 use serde::{Deserialize, Serialize};
@@ -9,6 +10,59 @@ use tokio::time::timeout;
 use crate::tools::find_adb;
 
 const DEFAULT_TIMEOUT_MS: u64 = 8000;
+
+fn re_ip_serial() -> &'static Regex {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| Regex::new(r"^\d+\.\d+\.\d+\.\d+(:\d+)?$").unwrap())
+}
+
+fn re_tls_serial() -> &'static Regex {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| Regex::new(r"(?i)\._adb-tls-[\w-]+\._tcp").unwrap())
+}
+
+fn re_local_serial() -> &'static Regex {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| Regex::new(r"(?i)\.local(:\d+)?$").unwrap())
+}
+
+fn re_valid_ip() -> &'static Regex {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| Regex::new(r"^(25[0-5]|2[0-4]\d|1?\d?\d)(\.(25[0-5]|2[0-4]\d|1?\d?\d)){3}$").unwrap())
+}
+
+fn re_src_ip() -> &'static Regex {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| Regex::new(r"src\s+(\d+\.\d+\.\d+\.\d+)").unwrap())
+}
+
+fn re_inet_ip() -> &'static Regex {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| Regex::new(r"inet\s+(\d+\.\d+\.\d+\.\d+)").unwrap())
+}
+
+fn re_leading_ip() -> &'static Regex {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| Regex::new(r"^(\d+\.\d+\.\d+\.\d+)").unwrap())
+}
+
+fn re_battery_level() -> &'static Regex {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| Regex::new(r"level:\s*(\d+)").unwrap())
+}
+
+#[derive(Debug, Clone, Default)]
+struct StaticProps {
+    model: String,
+    brand: String,
+    android_version: String,
+    hardware_serial: String,
+}
+
+fn static_props_cache() -> &'static Mutex<HashMap<String, StaticProps>> {
+    static CACHE: OnceLock<Mutex<HashMap<String, StaticProps>>> = OnceLock::new();
+    CACHE.get_or_init(Default::default)
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct DeviceInfo {
@@ -58,22 +112,18 @@ pub fn is_valid_serial(serial: &str) -> bool {
 }
 
 pub fn is_ip_serial(serial: &str) -> bool {
-    let re = Regex::new(r"^\d+\.\d+\.\d+\.\d+(:\d+)?$").unwrap();
-    re.is_match(serial)
+    re_ip_serial().is_match(serial)
 }
 
 pub fn is_wifi_serial(serial: &str) -> bool {
     if is_ip_serial(serial) {
         return true;
     }
-    let re_tls = Regex::new(r"(?i)\._adb-tls-[\w-]+\._tcp").unwrap();
-    let re_local = Regex::new(r"(?i)\.local(:\d+)?$").unwrap();
-    re_tls.is_match(serial) || re_local.is_match(serial)
+    re_tls_serial().is_match(serial) || re_local_serial().is_match(serial)
 }
 
 pub fn is_valid_ip(ip: &str) -> bool {
-    let re = Regex::new(r"^(25[0-5]|2[0-4]\d|1?\d?\d)(\.(25[0-5]|2[0-4]\d|1?\d?\d)){3}$").unwrap();
-    re.is_match(ip)
+    re_valid_ip().is_match(ip)
 }
 
 pub fn is_valid_port(port: u32) -> bool {
@@ -134,76 +184,122 @@ where
     run_adb(args, timeout_ms).await.unwrap_or_default()
 }
 
-pub async fn detect_device_ip(serial: &str) -> String {
-    // 1. Probar `ip route`
-    let route_out = adb_quiet(["-s", serial, "shell", "ip", "route"], 2500).await;
-    let re_src = Regex::new(r"src\s+(\d+\.\d+\.\d+\.\d+)").unwrap();
-    if let Some(caps) = re_src.captures(&route_out) {
-        if let Some(m) = caps.get(1) {
-            let ip = m.as_str();
-            if ip != "127.0.0.1" {
-                return ip.to_string();
-            }
+fn parse_ip_from_text(text: &str) -> String {
+    if let Some(caps) = re_src_ip().captures(text)
+        && let Some(m) = caps.get(1)
+    {
+        let ip = m.as_str();
+        if ip != "127.0.0.1" {
+            return ip.to_string();
         }
     }
-
-    // 2. Probar `ip addr show wlan0`
-    let addr_out = adb_quiet(["-s", serial, "shell", "ip", "-f", "inet", "addr", "show", "wlan0"], 2500).await;
-    let re_inet = Regex::new(r"inet\s+(\d+\.\d+\.\d+\.\d+)").unwrap();
-    if let Some(caps) = re_inet.captures(&addr_out) {
-        if let Some(m) = caps.get(1) {
-            return m.as_str().to_string();
+    if let Some(caps) = re_inet_ip().captures(text)
+        && let Some(m) = caps.get(1)
+    {
+        let ip = m.as_str();
+        if ip != "127.0.0.1" {
+            return ip.to_string();
         }
     }
-
     String::new()
+}
+
+pub async fn detect_device_ip(serial: &str) -> String {
+    let out = adb_quiet(
+        ["-s", serial, "shell", "ip route 2>/dev/null; ip -f inet addr show wlan0 2>/dev/null; true"],
+        2500,
+    )
+    .await;
+    parse_ip_from_text(&out)
+}
+
+#[derive(Debug, Default, PartialEq, Eq)]
+struct ProbeData {
+    model: String,
+    brand: String,
+    android_version: String,
+    hardware_serial: String,
+    battery_level: String,
+    ip: String,
+}
+
+fn parse_probe_output(out: &str) -> ProbeData {
+    let mut data = ProbeData::default();
+    let (head, ip_section) = match out.split_once("__IP__") {
+        Some((h, i)) => (h, i),
+        None => (out, ""),
+    };
+    for line in head.lines() {
+        let trimmed = line.trim();
+        if let Some(v) = trimmed.strip_prefix("__M__=") {
+            data.model = v.trim().to_string();
+        } else if let Some(v) = trimmed.strip_prefix("__B__=") {
+            data.brand = v.trim().to_string();
+        } else if let Some(v) = trimmed.strip_prefix("__V__=") {
+            data.android_version = v.trim().to_string();
+        } else if let Some(v) = trimmed.strip_prefix("__S__=") {
+            data.hardware_serial = v.trim().to_string();
+        } else if data.battery_level.is_empty()
+            && let Some(caps) = re_battery_level().captures(trimmed)
+        {
+            data.battery_level = caps.get(1).map(|m| m.as_str().to_string()).unwrap_or_default();
+        }
+    }
+    if !ip_section.is_empty() {
+        data.ip = parse_ip_from_text(ip_section);
+    }
+    data
 }
 
 pub async fn describe_device(serial: &str, state: &str) -> DeviceInfo {
     let is_wifi = is_wifi_serial(serial);
 
-    let ip_match = if let Some(caps) = Regex::new(r"^(\d+\.\d+\.\d+\.\d+)").unwrap().captures(serial) {
-        caps.get(1).map(|m| m.as_str().to_string())
-    } else {
-        None
+    let ip_match = re_leading_ip()
+        .captures(serial)
+        .and_then(|caps| caps.get(1))
+        .map(|m| m.as_str().to_string());
+
+    let cached = static_props_cache().lock().unwrap().get(serial).cloned();
+
+    // Un único `adb shell` por dispositivo en lugar de 6 procesos independientes
+    // cada 4 s; las propiedades fijas (modelo, marca, Android, serialno) se cachean.
+    let shell_cmd = match (&cached, ip_match.is_some()) {
+        (Some(_), true) => "dumpsys battery; true",
+        (Some(_), false) => "dumpsys battery; echo __IP__; ip route 2>/dev/null; ip -f inet addr show wlan0 2>/dev/null; true",
+        (None, true) => "printf '__M__=%s\\n__B__=%s\\n__V__=%s\\n__S__=%s\\n' \"$(getprop ro.product.model)\" \"$(getprop ro.product.brand)\" \"$(getprop ro.build.version.release)\" \"$(getprop ro.serialno)\"; dumpsys battery; true",
+        (None, false) => "printf '__M__=%s\\n__B__=%s\\n__V__=%s\\n__S__=%s\\n' \"$(getprop ro.product.model)\" \"$(getprop ro.product.brand)\" \"$(getprop ro.build.version.release)\" \"$(getprop ro.serialno)\"; dumpsys battery; echo __IP__; ip route 2>/dev/null; ip -f inet addr show wlan0 2>/dev/null; true",
     };
 
-    let prop = |name: &'static str| {
-        let s = serial.to_string();
-        async move { adb_quiet(["-s", &s, "shell", "getprop", name], 2500).await }
-    };
+    let raw = adb_quiet(["-s", serial, "shell", shell_cmd], 3000).await;
+    let probe = parse_probe_output(&raw);
 
-    let s_serial = serial.to_string();
-    let (model, brand, android_version, hw_serial, battery, detected_ip) = tokio::join!(
-        prop("ro.product.model"),
-        prop("ro.product.brand"),
-        prop("ro.build.version.release"),
-        prop("ro.serialno"),
-        async { adb_quiet(["-s", &s_serial, "shell", "dumpsys", "battery"], 2500).await },
-        async {
-            if let Some(ip) = ip_match {
-                ip
-            } else {
-                detect_device_ip(&s_serial).await
+    let props = match cached {
+        Some(p) => p,
+        None => {
+            let p = StaticProps {
+                model: probe.model,
+                brand: probe.brand,
+                android_version: probe.android_version,
+                hardware_serial: probe.hardware_serial,
+            };
+            if !p.model.is_empty() || !p.brand.is_empty() || !p.android_version.is_empty() || !p.hardware_serial.is_empty() {
+                static_props_cache().lock().unwrap().insert(serial.to_string(), p.clone());
             }
+            p
         }
-    );
-
-    let battery_level = if let Some(caps) = Regex::new(r"level:\s*(\d+)").unwrap().captures(&battery) {
-        caps.get(1).map(|m| m.as_str().to_string()).unwrap_or_default()
-    } else {
-        String::new()
     };
+
+    let detected_ip = ip_match.unwrap_or(probe.ip);
 
     DeviceInfo {
         serial: serial.to_string(),
-        model: if model.is_empty() { serial.to_string() } else { model },
-        brand,
-        android_version,
-        battery_level,
+        model: if props.model.is_empty() { serial.to_string() } else { props.model },
+        brand: props.brand,
+        android_version: props.android_version,
+        battery_level: probe.battery_level,
         is_wifi,
         state: state.to_string(),
-        hardware_serial: hw_serial,
+        hardware_serial: props.hardware_serial,
         ip: detected_ip,
     }
 }
@@ -263,6 +359,15 @@ pub async fn get_devices(active_scrcpy_serials: HashSet<String>) -> DevicesResul
         }
     }
 
+    // Limpiar entradas de caché de dispositivos que ya no están conectados
+    {
+        let online_set: HashSet<&str> = serials.iter().map(String::as_str).collect();
+        static_props_cache()
+            .lock()
+            .unwrap()
+            .retain(|k, _| online_set.contains(k.as_str()));
+    }
+
     // Obtener detalles de todos los dispositivos en paralelo
     let mut futures = Vec::new();
     for s in &serials {
@@ -294,9 +399,9 @@ pub async fn get_devices(active_scrcpy_serials: HashSet<String>) -> DevicesResul
             Some(prev) => {
                 let prev_active = active_scrcpy_serials.contains(&prev.serial);
                 let curr_active = active_scrcpy_serials.contains(&d.serial);
-                if curr_active && !prev_active {
-                    wifi_by_hw.insert(key, d.clone());
-                } else if !prev_active && is_ip_serial(&d.serial) && !is_ip_serial(&prev.serial) {
+                let prefer_current = !prev_active
+                    && (curr_active || (is_ip_serial(&d.serial) && !is_ip_serial(&prev.serial)));
+                if prefer_current {
                     wifi_by_hw.insert(key, d.clone());
                 }
             }
@@ -439,5 +544,59 @@ pub async fn enable_tcpip(serial: &str) -> SimpleResult {
         error: None,
         serial: None,
         ip: Some(final_ip),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn validates_serials_and_ips() {
+        assert!(is_valid_serial("RFCW30ABCDE"));
+        assert!(is_valid_serial("192.168.1.42:5555"));
+        assert!(!is_valid_serial("bad;rm -rf /"));
+        assert!(!is_valid_serial(""));
+
+        assert!(is_valid_ip("192.168.1.1"));
+        assert!(is_valid_ip("10.0.0.255"));
+        assert!(!is_valid_ip("256.1.1.1"));
+        assert!(!is_valid_ip("not-an-ip"));
+
+        assert!(is_wifi_serial("192.168.1.5:5555"));
+        assert!(is_wifi_serial("adb-XYZ._adb-tls-connect._tcp"));
+        assert!(!is_wifi_serial("RFCW30ABCDE"));
+    }
+
+    #[test]
+    fn parses_combined_probe_output() {
+        let sample = "\
+__M__=SM-A556E
+__B__=samsung
+__V__=15
+__S__=R5CX12345
+Current Battery Service state:
+  AC powered: false
+  USB powered: true
+  level: 84
+  temperature: 342
+__IP__
+192.168.1.0/24 dev wlan0 proto kernel scope link src 192.168.1.42
+";
+        let parsed = parse_probe_output(sample);
+        assert_eq!(parsed.model, "SM-A556E");
+        assert_eq!(parsed.brand, "samsung");
+        assert_eq!(parsed.android_version, "15");
+        assert_eq!(parsed.hardware_serial, "R5CX12345");
+        assert_eq!(parsed.battery_level, "84");
+        assert_eq!(parsed.ip, "192.168.1.42");
+    }
+
+    #[test]
+    fn parses_wlan0_fallback_ip() {
+        let sample = "  level: 50\n__IP__\ninet 10.0.0.77/24 brd 10.0.0.255 scope global wlan0\n";
+        let parsed = parse_probe_output(sample);
+        assert_eq!(parsed.battery_level, "50");
+        assert_eq!(parsed.ip, "10.0.0.77");
     }
 }

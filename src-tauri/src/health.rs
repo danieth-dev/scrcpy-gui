@@ -127,10 +127,10 @@ pub fn reason(h: &Health) -> String {
         };
         parts.push(format!("estado térmico {name}"));
     }
-    if !h.charging {
-        if let Some(b) = h.battery_level.filter(|b| *b <= 15) {
-            parts.push(format!("batería {b} %"));
-        }
+    if !h.charging
+        && let Some(b) = h.battery_level.filter(|b| *b <= 15)
+    {
+        parts.push(format!("batería {b} %"));
     }
     parts.join(", ")
 }
@@ -331,18 +331,18 @@ async fn monitor(serial: String, initial_level: u8, app: AppHandle, hm: HealthMo
         if !h.charging {
             if let Some(b) = h.battery_level {
                 let threshold = [5u8, 10, 15].into_iter().find(|th| b <= *th);
-                if let Some(th) = threshold {
-                    if warned_battery.is_none_or(|w| th < w) {
-                        warned_battery = Some(th);
-                        let _ = app.emit(
-                            "device:alert",
-                            serde_json::json!({
-                                "serial": serial,
-                                "kind": "battery",
-                                "message": format!("Batería del teléfono al {b} %: conéctalo a un cargador"),
-                            }),
-                        );
-                    }
+                if let Some(th) = threshold
+                    && warned_battery.is_none_or(|w| th < w)
+                {
+                    warned_battery = Some(th);
+                    let _ = app.emit(
+                        "device:alert",
+                        serde_json::json!({
+                            "serial": serial,
+                            "kind": "battery",
+                            "message": format!("Batería del teléfono al {b} %: conéctalo a un cargador"),
+                        }),
+                    );
                 }
             }
         } else {

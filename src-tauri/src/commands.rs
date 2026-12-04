@@ -1,5 +1,5 @@
 use std::collections::HashSet;
-use tauri::{AppHandle, Manager, State, Window};
+use tauri::{AppHandle, State, Window};
 
 use crate::adb::{self, DevicesResult, SimpleResult};
 use crate::scrcpy::{LaunchResult, ScrcpyManager, ScrcpyOptions};
@@ -27,11 +27,10 @@ pub async fn win_maximize(window: Window) {
 
 #[tauri::command]
 pub async fn win_close(window: Window, app: AppHandle) {
-    let scrcpy_manager = app.state::<ScrcpyManager>();
-    if scrcpy_manager.has_active_sessions() {
+    if crate::has_active_work(&app) {
         let _ = window.hide();
     } else {
-        app.exit(0);
+        crate::graceful_exit(app);
     }
 }
 
@@ -174,8 +173,9 @@ pub async fn vcam_start(
     }
     match vcam.start(serial.clone(), req, app.clone()).await {
         Ok(profile) => {
+            let started_at = vcam.active_started_at().await;
             monitor.ensure(serial, level, app).await;
-            Ok(serde_json::json!({ "ok": true, "profile": profile }))
+            Ok(serde_json::json!({ "ok": true, "profile": profile, "startedAt": started_at }))
         }
         Err(e) => Ok(serde_json::json!({ "ok": false, "error": e })),
     }
