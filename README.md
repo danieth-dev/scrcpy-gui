@@ -6,14 +6,14 @@ Interfaz gráfica para Windows de [scrcpy](https://github.com/Genymobile/scrcpy)
 
 ![Pantalla de dispositivos](docs/screenshots/dispositivos.png)
 
-## Descarga e instalación
+## Descarga y uso
 
-1. Descarga `scrcpy GUI_x.y.z_x64-setup.exe` de la [última versión](https://github.com/danieth-dev/scrcpy-gui/releases/latest).
-2. Ejecútalo. Pide permisos de Administrador una sola vez para instalar la app y el driver de la cámara virtual **Unity Video Capture**.
-3. En el teléfono, activa la **depuración USB** (Ajustes › Acerca del teléfono › toca 7 veces "Número de compilación" y luego, en Opciones de desarrollador, activa "Depuración USB").
-4. Conecta el teléfono por cable y acepta el aviso "Permitir depuración USB".
+Desde la [última versión](https://github.com/danieth-dev/scrcpy-gui/releases/latest) puedes elegir el formato que prefieras:
 
-El instalador ya trae scrcpy, adb y todo lo necesario. No hay que instalar nada más.
+- **Sin instalar (Portable):** descarga `scrcpy-gui_x.y.z_win64-portable.zip`, descomprímelo en cualquier carpeta y haz doble clic en **`scrcpy-gui.exe`**. Abre al instante sin pedir Administrador. *(Si además quieres usar la cámara virtual en Zoom/Meet/OBS, pulsa «Instalar driver» una vez dentro de Ajustes.)*
+- **Instalador:** descarga `scrcpy GUI_x.y.z_x64-setup.exe` y ejecútalo. Instala la app en Windows, crea el acceso directo y registra automáticamente el driver de la cámara virtual **Unity Video Capture**.
+
+En ambos casos ya viene todo incluido (`scrcpy`, `adb` y librerías). Luego solo activa en tu Android la **depuración USB** (o **Depuración inalámbrica** en Android 11+ para escanear el código QR desde la pestaña Wi-Fi).
 
 ## Qué puedes hacer
 
@@ -58,13 +58,13 @@ npm run vendor:sync -- "C:\ruta\a\scrcpy-win64-vX.Y"
 npm run dev
 ```
 
-Para generar el instalador:
+Para generar el instalador y la edición portable (`.zip`):
 
 ```bash
-npm run build
+npm run build:all
 ```
 
-Queda en `src-tauri/target/release/bundle/nsis/scrcpy GUI_<versión>_x64-setup.exe`.
+Quedan en `src-tauri/target/release/bundle/nsis/scrcpy GUI_<versión>_x64-setup.exe` y `dist/scrcpy-gui_<versión>_win64-portable.zip`.
 
 El código Rust está en `src-tauri/src/`:
 

@@ -523,7 +523,7 @@ mod tests {
         let sample = "\
 List of discovered mdns services
 studio-Ab12Cd34Ef\t_adb-tls-pairing._tcp.\t192.168.1.42:37123
-adb-R5CX12345-xYz123\t_adb-tls-connect._tcp\t192.168.1.42:41759
+adb-TESTSERIAL01-xYz123\t_adb-tls-connect._tcp\t192.168.1.42:41759
 adb-v6-test\t_adb-tls-connect._tcp\t[fe80::1]:42000
 * daemon started successfully
 ";
@@ -557,7 +557,7 @@ adb-v6-test\t_adb-tls-connect._tcp\t[fe80::1]:42000
     #[test]
     fn manual_disconnect_key_extraction() {
         assert_eq!(key_from_serial("192.168.1.42:5555"), "192.168.1.42");
-        assert_eq!(key_from_serial("adb-R5CX12345._adb-tls-connect._tcp"), "adb-R5CX12345");
+        assert_eq!(key_from_serial("adb-TESTSERIAL01._adb-tls-connect._tcp"), "adb-TESTSERIAL01");
         mark_manually_disconnected("192.168.99.99:5555");
         assert!(auto_state().lock().unwrap().suppressed.contains("192.168.99.99"));
         clear_manually_disconnected("192.168.99.99:41000");

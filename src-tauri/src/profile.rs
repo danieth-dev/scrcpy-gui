@@ -146,13 +146,19 @@ pub struct DisplayInfo {
     pub refresh: Vec<u32>,
 }
 
-/// Interpreta `wm size` + la línea `supportedRefreshRates [...]` de
-/// `dumpsys display`. Si hay "Override size" (resolución reducida en los
-/// ajustes del teléfono), manda ese: es lo que se captura.
+/// Interpreta `wm size` + frecuencias de refresco de `dumpsys display`
+/// (`supportedRefreshRates [...]` y `supportedModes`/`DisplayModeRecord` con `fps=` / `vsyncRate=`).
+/// Si hay "Override size" (resolución reducida en ajustes del teléfono), manda ese.
 pub fn parse_display(out: &str) -> Option<DisplayInfo> {
     let mut physical = None;
     let mut over = None;
     let mut refresh: Vec<u32> = Vec::new();
+    let mut push_hz = |f: f32| {
+        let hz = f.round() as u32;
+        if (24..=240).contains(&hz) && !refresh.contains(&hz) {
+            refresh.push(hz);
+        }
+    };
     for line in out.lines() {
         let l = line.trim();
         if let Some(v) = l.strip_prefix("Physical size:") {
@@ -163,9 +169,18 @@ pub fn parse_display(out: &str) -> Option<DisplayInfo> {
             let list = rest.split(']').next().unwrap_or("");
             for x in list.split(',') {
                 if let Ok(f) = x.trim().parse::<f32>() {
-                    let f = f.round() as u32;
-                    if f > 0 && !refresh.contains(&f) {
-                        refresh.push(f);
+                    push_hz(f);
+                }
+            }
+        } else if l.contains("supportedModes") || l.contains("DisplayModeRecord") {
+            for key in ["fps=", "vsyncRate="] {
+                for seg in l.split(key).skip(1) {
+                    let num: String = seg
+                        .chars()
+                        .take_while(|c| c.is_ascii_digit() || *c == '.')
+                        .collect();
+                    if let Ok(f) = num.parse::<f32>() {
+                        push_hz(f);
                     }
                 }
             }
@@ -179,9 +194,33 @@ pub fn parse_display(out: &str) -> Option<DisplayInfo> {
     Some(DisplayInfo { width: w, height: h, refresh })
 }
 
+/// Evita codificadores hardware especializados (seguros/DRM, Wi-Fi Display o
+/// modo bajo consumo) que suelen rechazar resoluciones normales en algunos chips.
+fn is_specialized_encoder(name: &str) -> bool {
+    let low = name.to_ascii_lowercase();
+    low.contains(".secure")
+        || low.contains("secure.")
+        || low.contains(".low_power")
+        || low.contains("lowpower")
+        || low.contains(".wfd")
+        || low.contains(".dolby")
+        || low.contains(".dv.")
+}
+
 impl DeviceCaps {
     pub fn hw_encoder(&self, codec: &str) -> Option<&EncoderInfo> {
-        self.encoders.iter().find(|e| e.hw && e.codec == codec)
+        // 1. Preferir codificador Codec2 (`c2.`) hardware estándar
+        self.encoders
+            .iter()
+            .find(|e| e.hw && e.codec == codec && e.name.starts_with("c2.") && !is_specialized_encoder(&e.name))
+            // 2. Si no hay `c2.`, cualquier hardware estándar (p. ej. `OMX.qcom...`, `OMX.MTK...`)
+            .or_else(|| {
+                self.encoders
+                    .iter()
+                    .find(|e| e.hw && e.codec == codec && !is_specialized_encoder(&e.name))
+            })
+            // 3. Último recurso: el primer `(hw)` disponible
+            .or_else(|| self.encoders.iter().find(|e| e.hw && e.codec == codec))
     }
 
     pub fn hw_codecs(&self) -> Vec<String> {
@@ -218,7 +257,7 @@ pub fn parse_caps(out: &str) -> DeviceCaps {
     for raw in out.lines() {
         let line = raw.trim();
 
-        // --video-codec=h264 --video-encoder=c2.exynos.h264.encoder   (hw) [vendor]
+        // --video-codec=h264 --video-encoder=c2.vendor.h264.encoder   (hw) [vendor]
         if let Some(rest) = line.strip_prefix("--video-codec=") {
             let codec = rest.split_whitespace().next().unwrap_or("").to_string();
             let name = line
@@ -307,8 +346,8 @@ pub async fn device_caps(serial: &str) -> Result<DeviceCaps, String> {
         String::from_utf8_lossy(&out.stderr)
     );
     let mut caps = parse_caps(&text);
-    // Pantalla: tamaño en uso y refresco (barato, sin el servidor).
-    let disp_cmd = "wm size; dumpsys display 2>/dev/null | grep -m1 -o 'supportedRefreshRates \\[[^]]*\\]'";
+    // Pantalla: tamaño en uso y refresco (compatible desde Android 5 hasta 16).
+    let disp_cmd = "wm size; dumpsys display 2>/dev/null | grep 'supported' 2>/dev/null; true";
     if let Ok(Ok(out)) = tokio::time::timeout(
         Duration::from_secs(5),
         run_adb(&t.adb, &["-s", serial, "shell", disp_cmd]),
@@ -564,11 +603,10 @@ pub fn resolve(caps: Option<&DeviceCaps>, req: &ProfileRequest, target: Target) 
             &caps.cameras[0]
         });
 
-    // 2. Alta velocidad: NO se usa automáticamente. Muchos fabricantes
-    //    (p. ej. Samsung) anuncian 120/240 fps pero cierran la cámara al abrir
-    //    una sesión de alta velocidad desde fuera de su app (probado en un
-    //    SM-A556E: "Camera disconnected" con H.264 y H.265, 120 y 240 fps).
-    //    Fiabilidad primero: se queda en el máximo de fps normales.
+    // 2. Alta velocidad: NO se usa automáticamente. Varios fabricantes anuncian
+    //    120/240 fps pero cierran la cámara al abrir una sesión de alta velocidad
+    //    desde fuera de su app nativa ("Camera disconnected"). Fiabilidad primero:
+    //    se queda en el máximo de fps normales.
     let high_speed = false;
     let mut fps = 0u32;
     let normal_max = cam.fps.iter().copied().max().unwrap_or(30);
@@ -736,6 +774,15 @@ pub fn camera_options(caps: &DeviceCaps) -> Vec<CameraOption> {
             .copied()
             .filter(|&(w, h)| is_16_9(w, h) && w <= 3840 && (360..=2160).contains(&h))
             .collect();
+        // Respaldo para tablets o cámaras frontales que sólo ofrecen 4:3 u otras relaciones.
+        if sizes.is_empty() {
+            sizes = cam
+                .sizes
+                .iter()
+                .copied()
+                .filter(|&(w, h)| w <= 3840 && (240..=2160).contains(&h))
+                .collect();
+        }
         sizes.sort_by_key(|&(w, h)| std::cmp::Reverse(w as u64 * h as u64));
         sizes.dedup_by_key(|s| s.1);
         let mut fps = cam.fps.clone();
@@ -919,11 +966,13 @@ mod tests {
 
     const SAMPLE: &str = "\
 [server] INFO: List of video encoders:
-    --video-codec=h264 --video-encoder=c2.exynos.h264.encoder         (hw) [vendor]
-    --video-codec=h264 --video-encoder=c2.android.avc.encoder         (sw)
-    --video-codec=h264 --video-encoder=c2.exynos.h264.wfd.encoder     (hw) [vendor] (alias for c2.exynos.h264.encoder)
-    --video-codec=h265 --video-encoder=c2.exynos.hevc.encoder         (hw) [vendor]
-    --video-codec=av1 --video-encoder=c2.android.av1.encoder          (sw)
+    --video-codec=h264 --video-encoder=c2.vendor.h264.low_power.encoder (hw) [vendor]
+    --video-codec=h264 --video-encoder=c2.vendor.h264.encoder           (hw) [vendor]
+    --video-codec=h264 --video-encoder=c2.android.avc.encoder           (sw)
+    --video-codec=h264 --video-encoder=c2.vendor.h264.wfd.encoder       (hw) [vendor] (alias for c2.vendor.h264.encoder)
+    --video-codec=h265 --video-encoder=c2.vendor.hevc.secure.encoder    (hw) [vendor]
+    --video-codec=h265 --video-encoder=c2.vendor.hevc.encoder           (hw) [vendor]
+    --video-codec=av1 --video-encoder=c2.android.av1.encoder            (sw)
 [server] INFO: List of cameras:
     --camera-id=0    (back, 4080x3060, fps={15, 20, 24, 30}, zoom-range=[1, 8])
         - 4080x3060
@@ -962,7 +1011,7 @@ mod tests {
         assert_eq!(c.cameras[0].high_speed, vec![((1280, 720), vec![120, 240])]);
         assert_eq!(c.cameras[1].facing, "front");
         assert_eq!(c.hw_codecs(), vec!["h264", "h265"]);
-        assert_eq!(c.encoders.len(), 4); // alias descartado
+        assert_eq!(c.encoders.len(), 6); // alias descartado
     }
 
     #[test]
@@ -971,7 +1020,7 @@ mod tests {
         let p = resolve(Some(&c), &req("front", 1440, 30, "h264"), Target::Vcam);
         assert_eq!((p.width, p.height, p.fps), (2560, 1440, 30));
         assert_eq!(p.camera_id.as_deref(), Some("1"));
-        assert_eq!(p.encoder.as_deref(), Some("c2.exynos.h264.encoder"));
+        assert_eq!(p.encoder.as_deref(), Some("c2.vendor.h264.encoder"));
         assert!(p.notes.is_empty(), "{:?}", p.notes);
     }
 
@@ -1005,7 +1054,7 @@ mod tests {
         let c = parse_caps(SAMPLE);
         let p = resolve(Some(&c), &req("back", 1080, 30, "av1"), Target::Window);
         assert_eq!(p.codec, "h265");
-        assert_eq!(p.encoder.as_deref(), Some("c2.exynos.hevc.encoder"));
+        assert_eq!(p.encoder.as_deref(), Some("c2.vendor.hevc.encoder"));
     }
 
     #[test]
@@ -1044,27 +1093,46 @@ mod tests {
         assert!(a.differs(&c720));
     }
 
-    const A55_DISPLAY: &str = "Physical size: 1080x2340
+    const SAMPLE_DISPLAY: &str = "Physical size: 1080x2340
 supportedRefreshRates [120.00001, 60.0]
 ";
 
-    fn a55() -> DeviceCaps {
+    fn sample_phone() -> DeviceCaps {
         let mut c = parse_caps(SAMPLE);
-        c.display = parse_display(A55_DISPLAY);
+        c.display = parse_display(SAMPLE_DISPLAY);
         c
     }
 
     #[test]
     fn parses_display() {
-        let d = parse_display(A55_DISPLAY).unwrap();
+        let d = parse_display(SAMPLE_DISPLAY).unwrap();
         assert_eq!((d.width, d.height, d.refresh.clone()), (1080, 2340, vec![120, 60]));
         let o = parse_display("Physical size: 1440x3120\nOverride size: 1080x2340\n").unwrap();
         assert_eq!((o.width, o.height), (1080, 2340));
+        let modes = parse_display(
+            "Physical size: 1080x2400\nsupportedModes=[DisplayModeRecord{mMode={id=1, width=1080, height=2400, fps=90.00001}}, DisplayModeRecord{mMode={id=2, width=1080, height=2400, vsyncRate=60.0}}]\n",
+        )
+        .unwrap();
+        assert_eq!(modes.refresh, vec![90, 60]);
+    }
+
+    #[test]
+    fn camera_options_falls_back_when_no_16_9() {
+        let raw = "\
+[server] INFO: List of cameras:
+    --camera-id=1    (front, 1600x1200, fps={30})
+        - 1600x1200
+        - 1280x960
+        - 640x480
+";
+        let o = camera_options(&parse_caps(raw));
+        assert_eq!(o.len(), 1);
+        assert_eq!(o[0].sizes, vec![(1600, 1200), (1280, 960), (640, 480)]);
     }
 
     #[test]
     fn max_quality_camera() {
-        let c = a55();
+        let c = sample_phone();
         let mut r = req("back", 720, 15, "h264");
         r.quality = Some("max".into());
         let p = resolve(Some(&c), &r, Target::Vcam);
@@ -1085,7 +1153,7 @@ supportedRefreshRates [120.00001, 60.0]
 
     #[test]
     fn camera_options_lists_real_choices() {
-        let o = camera_options(&a55());
+        let o = camera_options(&sample_phone());
         let back = o.iter().find(|c| c.facing == "back").unwrap();
         assert_eq!(back.sizes, vec![(3840, 2160), (2560, 1440), (1920, 1080), (1280, 720)]);
         assert_eq!(back.fps, vec![15, 20, 24, 30]);
@@ -1095,7 +1163,7 @@ supportedRefreshRates [120.00001, 60.0]
 
     #[test]
     fn screen_resolution_uses_short_side() {
-        let c = a55();
+        let c = sample_phone();
         let base = ScreenRequest { res: Some(1080), fps: Some(60), codec: Some("h264".into()), bitrate: Some(8), ..Default::default() };
         let p = resolve_screen(Some(&c), &base);
         assert_eq!((p.max_size, p.width, p.height), (0, 1080, 2340)); // nativa

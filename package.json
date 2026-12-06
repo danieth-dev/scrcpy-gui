@@ -1,11 +1,13 @@
 {
   "name": "scrcpy-gui",
-  "version": "2.1.0",
+  "version": "2.1.1",
   "description": "Interfaz gráfica nativa para scrcpy en Rust con Tauri v2",
   "scripts": {
     "start": "node scripts/sync-ui.js && tauri dev",
     "dev": "node scripts/sync-ui.js && tauri dev",
-    "build": "node scripts/sync-ui.js && tauri build",
+    "build": "node scripts/build-release.js",
+    "build:portable": "node scripts/build-portable.js",
+    "build:all": "node scripts/build-release.js && node scripts/build-portable.js --skip-build",
     "sync:ui": "node scripts/sync-ui.js",
     "vendor:sync": "node scripts/sync-vendor.js"
   },

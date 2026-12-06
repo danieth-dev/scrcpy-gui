@@ -54,6 +54,10 @@ pub struct ScrcpyOptions {
     /// que no salte de sitio (lo fija el backend).
     #[serde(default, skip_deserializing)]
     pub window_geometry: Option<(i32, i32, u32, u32)>,
+    /// Modo compatible: omite `--video-codec-options` y `--video-encoder` en
+    /// teléfonos que rechazan opciones de baja latencia o codificadores forzados.
+    #[serde(default, skip_deserializing)]
+    pub compatible_mode: bool,
 }
 
 impl ScrcpyOptions {
@@ -186,6 +190,29 @@ pub struct ScrcpyManager {
     active: Arc<AtomicBool>,
 }
 
+/// ¿El fallo inmediato de scrcpy sugiere incompatibilidad de códec/opciones
+/// (frecuente en Android < 11 o algunos codificadores MediaTek/Qualcomm)?
+fn should_retry_compatible(log: &str) -> bool {
+    let low = log.to_ascii_lowercase();
+    if low.contains("device not found")
+        || low.contains("unauthorized")
+        || low.contains("offline")
+        || low.contains("camera disconnected")
+        || low.contains("no such device")
+    {
+        return false;
+    }
+    low.contains("codec")
+        || low.contains("encoder")
+        || low.contains("configure")
+        || low.contains("illegalstate")
+        || low.contains("illegalargument")
+        || low.contains("unsupported")
+        || low.contains("low-latency")
+        || low.contains("bframes")
+        || low.contains("mediacodec")
+}
+
 impl ScrcpyManager {
     pub fn new() -> Self {
         Self::default()
@@ -274,6 +301,24 @@ impl ScrcpyManager {
         serial: String,
         options: ScrcpyOptions,
     ) -> LaunchResult {
+        let first = self.launch_attempt(app.clone(), serial.clone(), options.clone()).await;
+        if first.ok || options.compatible_mode {
+            return first;
+        }
+        if first.error.as_deref().is_some_and(should_retry_compatible) {
+            let mut fallback = options;
+            fallback.compatible_mode = true;
+            return self.launch_attempt(app, serial, fallback).await;
+        }
+        first
+    }
+
+    async fn launch_attempt(
+        &self,
+        app: AppHandle,
+        serial: String,
+        options: ScrcpyOptions,
+    ) -> LaunchResult {
         if !is_valid_serial(&serial) {
             return LaunchResult { profile: None, screen_profile: None, ok: false, pid: None, error: Some("Serial no válido".into()) };
         }
@@ -298,6 +343,7 @@ impl ScrcpyManager {
             }
         }
 
+        let compatible = options.compatible_mode;
         let options_for_session = options.clone();
         let mut args: Vec<String> = vec![
             "-s".to_string(),
@@ -319,7 +365,11 @@ impl ScrcpyManager {
             // Mismo resolvedor que la cámara virtual: ajustes de la UI ->
             // configuración que el teléfono soporta de verdad.
             let req = options.profile_request();
-            let p = profile::resolve_for(&serial, &req, Target::Window).await;
+            let mut p = profile::resolve_for(&serial, &req, Target::Window).await;
+            if compatible {
+                p.codec = "h264".into();
+                p.encoder = None;
+            }
             args.push("--video-source=camera".to_string());
             args.push("--no-audio".to_string());
             match &p.camera_id {
@@ -341,7 +391,9 @@ impl ScrcpyManager {
                 args.push(format!("--capture-orientation={}", p.orientation));
             }
             args.push(format!("--video-codec={}", p.codec));
-            if let Some(enc) = &p.encoder {
+            if !compatible
+                && let Some(enc) = &p.encoder
+            {
                 args.push(format!("--video-encoder={enc}"));
             }
             args.push(format!("--video-bit-rate={}M", p.bitrate_mbps));
@@ -358,13 +410,19 @@ impl ScrcpyManager {
             }
             // Imagen adaptada a la pantalla de este teléfono (resolución por
             // lado corto, fps ≤ refresco, códec por hardware).
-            let sp = profile::resolve_screen_for(&serial, &options.screen_request()).await;
+            let mut sp = profile::resolve_screen_for(&serial, &options.screen_request()).await;
+            if compatible {
+                sp.codec = "h264".into();
+                sp.encoder = None;
+            }
             if sp.max_size > 0 {
                 args.push(format!("--max-size={}", sp.max_size));
             }
             args.push(format!("--max-fps={}", sp.fps));
             args.push(format!("--video-codec={}", sp.codec));
-            if let Some(enc) = &sp.encoder {
+            if !compatible
+                && let Some(enc) = &sp.encoder
+            {
                 args.push(format!("--video-encoder={enc}"));
             }
             args.push(format!("--video-bit-rate={}M", sp.bitrate_mbps));
@@ -373,7 +431,9 @@ impl ScrcpyManager {
         }
 
         args.push("--video-buffer=0".to_string());
-        args.push("--video-codec-options=low-latency=1,max-bframes=0".to_string());
+        if !compatible {
+            args.push("--video-codec-options=low-latency=1,max-bframes=0".to_string());
+        }
 
         if !camera_only
             && let Some(ref o) = options.orientation
@@ -463,6 +523,29 @@ impl ScrcpyManager {
                     cap_log(&mut b);
                 }
             });
+        }
+
+        // Comprobar arranque inmediato (900 ms) antes de registrar la sesión,
+        // evitando eventos `scrcpy:stopped` falsos si hace falta reintento compatible.
+        for _ in 0..6 {
+            tokio::time::sleep(Duration::from_millis(150)).await;
+            if let Ok(Some(status)) = child.try_wait() {
+                // Dar un breve respiro para terminar de drenar stderr.
+                tokio::time::sleep(Duration::from_millis(80)).await;
+                let code = status.code().unwrap_or(-1);
+                let log = log_buffer.lock().await.clone();
+                return LaunchResult {
+                    profile: None,
+                    screen_profile: None,
+                    ok: false,
+                    pid: None,
+                    error: Some(if log.trim().is_empty() {
+                        format!("scrcpy salió de inmediato (código {code})")
+                    } else {
+                        log.trim().to_string()
+                    }),
+                };
+            }
         }
 
         // Registrar sesión activa
@@ -556,42 +639,6 @@ impl ScrcpyManager {
                 }
             }
         });
-
-        // Verificación de early-fail (900ms)
-        tokio::time::sleep(Duration::from_millis(900)).await;
-        let early_exit_code = {
-            let mut sessions = self.sessions.lock().await;
-            if let Some(session) = sessions.get_mut(&serial) {
-                if session.generation == generation {
-                    if let Ok(Some(status)) = session.child.try_wait() {
-                        let code = status.code().unwrap_or(-1);
-                        sessions.remove(&serial);
-                        Some(code)
-                    } else {
-                        None
-                    }
-                } else {
-                    None
-                }
-            } else {
-                None
-            }
-        };
-        if let Some(code) = early_exit_code {
-            self.sync_active().await;
-            let log = log_buffer.lock().await.clone();
-            return LaunchResult {
-                profile: None,
-                screen_profile: None,
-                ok: false,
-                pid: None,
-                error: Some(if log.trim().is_empty() {
-                    format!("scrcpy salió de inmediato (código {code})")
-                } else {
-                    log.trim().to_string()
-                }),
-            };
-        }
 
         LaunchResult {
             profile: applied_profile,

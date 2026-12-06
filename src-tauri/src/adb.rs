@@ -263,13 +263,13 @@ pub async fn describe_device(serial: &str, state: &str) -> DeviceInfo {
 
     let cached = static_props_cache().lock().unwrap().get(serial).cloned();
 
-    // Un único `adb shell` por dispositivo en lugar de 6 procesos independientes
-    // cada 4 s; las propiedades fijas (modelo, marca, Android, serialno) se cachean.
+    // Un único `adb shell` por dispositivo (compatible desde Android 5.0 con `echo`);
+    // las propiedades fijas (modelo, marca, Android, serialno) se cachean.
     let shell_cmd = match (&cached, ip_match.is_some()) {
         (Some(_), true) => "dumpsys battery; true",
         (Some(_), false) => "dumpsys battery; echo __IP__; ip route 2>/dev/null; ip -f inet addr show wlan0 2>/dev/null; true",
-        (None, true) => "printf '__M__=%s\\n__B__=%s\\n__V__=%s\\n__S__=%s\\n' \"$(getprop ro.product.model)\" \"$(getprop ro.product.brand)\" \"$(getprop ro.build.version.release)\" \"$(getprop ro.serialno)\"; dumpsys battery; true",
-        (None, false) => "printf '__M__=%s\\n__B__=%s\\n__V__=%s\\n__S__=%s\\n' \"$(getprop ro.product.model)\" \"$(getprop ro.product.brand)\" \"$(getprop ro.build.version.release)\" \"$(getprop ro.serialno)\"; dumpsys battery; echo __IP__; ip route 2>/dev/null; ip -f inet addr show wlan0 2>/dev/null; true",
+        (None, true) => "echo \"__M__=$(getprop ro.product.model)\"; echo \"__B__=$(getprop ro.product.brand)\"; echo \"__V__=$(getprop ro.build.version.release)\"; echo \"__S__=$(getprop ro.serialno)\"; dumpsys battery; true",
+        (None, false) => "echo \"__M__=$(getprop ro.product.model)\"; echo \"__B__=$(getprop ro.product.brand)\"; echo \"__V__=$(getprop ro.build.version.release)\"; echo \"__S__=$(getprop ro.serialno)\"; dumpsys battery; echo __IP__; ip route 2>/dev/null; ip -f inet addr show wlan0 2>/dev/null; true",
     };
 
     let raw = adb_quiet(["-s", serial, "shell", shell_cmd], 3000).await;
@@ -615,7 +615,7 @@ mod tests {
 
     #[test]
     fn validates_serials_and_ips() {
-        assert!(is_valid_serial("RFCW30ABCDE"));
+        assert!(is_valid_serial("USBDEV0001"));
         assert!(is_valid_serial("192.168.1.42:5555"));
         assert!(!is_valid_serial("bad;rm -rf /"));
         assert!(!is_valid_serial(""));
@@ -627,16 +627,16 @@ mod tests {
 
         assert!(is_wifi_serial("192.168.1.5:5555"));
         assert!(is_wifi_serial("adb-XYZ._adb-tls-connect._tcp"));
-        assert!(!is_wifi_serial("RFCW30ABCDE"));
+        assert!(!is_wifi_serial("USBDEV0001"));
     }
 
     #[test]
     fn parses_combined_probe_output() {
         let sample = "\
-__M__=SM-A556E
-__B__=samsung
+__M__=Phone-1
+__B__=android
 __V__=15
-__S__=R5CX12345
+__S__=TESTSERIAL01
 Current Battery Service state:
   AC powered: false
   USB powered: true
@@ -646,10 +646,10 @@ __IP__
 192.168.1.0/24 dev wlan0 proto kernel scope link src 192.168.1.42
 ";
         let parsed = parse_probe_output(sample);
-        assert_eq!(parsed.model, "SM-A556E");
-        assert_eq!(parsed.brand, "samsung");
+        assert_eq!(parsed.model, "Phone-1");
+        assert_eq!(parsed.brand, "android");
         assert_eq!(parsed.android_version, "15");
-        assert_eq!(parsed.hardware_serial, "R5CX12345");
+        assert_eq!(parsed.hardware_serial, "TESTSERIAL01");
         assert_eq!(parsed.battery_level, "84");
         assert_eq!(parsed.ip, "192.168.1.42");
     }

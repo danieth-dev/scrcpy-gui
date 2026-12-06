@@ -18,20 +18,18 @@ La versión está en **tres** archivos y tienen que coincidir:
 
 Después añade la entrada en `CHANGELOG.md`.
 
-## 2. Comprueba y genera el instalador
+## 2. Comprueba y genera instalador + edición portable
 
 ```bash
 npm run vendor:sync -- "C:\ruta\a\scrcpy-win64-vX.Y"   # solo si cambias de versión de scrcpy
-cd src-tauri && cargo test --release --lib && cd ..
-npm run build
+cd src-tauri && cargo test --release --lib && cargo clippy --release --all-targets -- -D warnings && cd ..
+npm run build:all
 ```
 
-Se genera `src-tauri/target/release/bundle/nsis/scrcpy GUI_X.Y.Z_x64-setup.exe`. Este instalador:
+Se generan ambos paquetes (con el binario compilado sin rutas locales gracias a `scripts/build-release.js`):
 
-- Instala para todos los usuarios (pide permisos de Administrador una vez).
-- Copia `vendor/` (scrcpy, adb y el driver) junto al programa.
-- Registra la cámara virtual **Unity Video Capture** de 32 y 64 bits, y la quita al desinstalar.
-- Incluye `LICENSE`, `NOTICE` y `THIRD_PARTY_LICENSES.md`.
+- `src-tauri/target/release/bundle/nsis/scrcpy GUI_X.Y.Z_x64-setup.exe` (instalador para todos los usuarios; registra y desinstala automáticamente **Unity Video Capture** de 32 y 64 bits).
+- `dist/scrcpy-gui_X.Y.Z_win64-portable.zip` (carpeta portable lista para descomprimir y abrir `scrcpy-gui.exe` sin instalar nada).
 
 No hace falta `ffmpeg.exe`: la cámara virtual usa las DLL de FFmpeg que trae scrcpy. Si actualizas scrcpy y su FFmpeg cambia de versión mayor, la cámara virtual avisará y no arrancará hasta comprobar los offsets en `decoder.rs`.
 

@@ -528,12 +528,12 @@ impl VcamManager {
         self.state.lock().await.session.as_ref().map(|s| s.started_at)
     }
 
-    /// ¿Está registrado el filtro "Unity Video Capture"? `bits` = 64 o 32
-    /// (vista del registro correspondiente).
+    /// ¿Está registrado el filtro "Unity Video Capture" Y existe realmente su DLL
+    /// en disco? (en modo portable evita dar por válido un registro cuya carpeta se movió).
     pub fn driver_registered(bits: u32) -> bool {
         let view = if bits == 32 { "/reg:32" } else { "/reg:64" };
         ["scrcpy Virtual Camera", "Unity Video Capture"].iter().any(|name| {
-            no_window_std(std::process::Command::new("reg.exe").args([
+            let Ok(out) = no_window_std(std::process::Command::new("reg.exe").args([
                 "query",
                 r"HKLM\SOFTWARE\Classes\CLSID\{860BB310-5D01-11d0-BD3B-00A0C911CE86}\Instance",
                 "/s",
@@ -541,9 +541,31 @@ impl VcamManager {
                 name,
                 view,
             ]))
-            .output()
-            .map(|o| o.status.success())
-            .unwrap_or(false)
+            .output() else {
+                return false;
+            };
+            if !out.status.success() {
+                return false;
+            }
+            let text = String::from_utf8_lossy(&out.stdout);
+            let Some(clsid) = extract_instance_clsid(&text) else {
+                return true;
+            };
+            let key = format!(r"HKLM\SOFTWARE\Classes\CLSID\{clsid}\InprocServer32");
+            let Ok(srv) = no_window_std(std::process::Command::new("reg.exe").args([
+                "query", &key, "/ve", view,
+            ]))
+            .output() else {
+                return false;
+            };
+            if !srv.status.success() {
+                return false;
+            }
+            let srv_text = String::from_utf8_lossy(&srv.stdout);
+            match extract_reg_sz_value(&srv_text) {
+                Some(path) => std::path::Path::new(&path).is_file(),
+                None => false,
+            }
         })
     }
 
@@ -592,6 +614,21 @@ impl VcamManager {
         request: &ProfileRequest,
         cancel: &AtomicBool,
     ) -> Result<StartBundle, String> {
+        match Self::start_setup_attempt(serial, request, cancel, false).await {
+            Ok(b) => Ok(b),
+            Err(e) if !cancel.load(Ordering::SeqCst) && should_retry_vcam_compatible(&e) => {
+                Self::start_setup_attempt(serial, request, cancel, true).await
+            }
+            Err(e) => Err(e),
+        }
+    }
+
+    async fn start_setup_attempt(
+        serial: &str,
+        request: &ProfileRequest,
+        cancel: &AtomicBool,
+        compatible: bool,
+    ) -> Result<StartBundle, String> {
         let check_cancel = || -> Result<(), String> {
             if cancel.load(Ordering::SeqCst) {
                 Err("Inicio cancelado".into())
@@ -614,11 +651,14 @@ impl VcamManager {
         // Ajustes de la UI -> configuración que este teléfono soporta (mismo
         // resolvedor que la cámara en ventana). Todo lo que va al comando
         // `adb shell` sale de aquí ya validado: nada de texto libre.
-        let prof = profile::resolve_for(serial, request, Target::Vcam).await;
+        let mut prof = profile::resolve_for(serial, request, Target::Vcam).await;
+        if compatible {
+            prof.codec = "h264".into();
+            prof.encoder = None;
+        }
         check_cancel()?;
         // 1 hilo = mínima latencia (sobra hasta 1080p: ~110 fps). En 1440p/4K,
-        // 2 hilos (1 frame más de latencia) para ir holgado: un hilo da ~37 fps
-        // en 4K H.265 en un Ryzen 5 5600G.
+        // 2 hilos (1 frame más de latencia) para ir holgado.
         let decode_threads = if prof.width.max(prof.height) > 1920 { 2 } else { 1 };
 
         let version = scrcpy_version(&t.scrcpy).await?;
@@ -681,14 +721,20 @@ impl VcamManager {
             prof.codec,
             prof.bitrate_mbps as u64 * 1_000_000
         );
-        if let Some(enc) = &prof.encoder {
+        if !compatible
+            && let Some(enc) = &prof.encoder
+        {
             codec_opts.push_str(&format!(" video_encoder={enc}"));
         }
+        let extra_opts = if compatible {
+            ""
+        } else {
+            " video_codec_options=low-latency=1,max-bframes=0"
+        };
         let server_cmd = format!(
             "CLASSPATH={DEVICE_SERVER_PATH} app_process / com.genymobile.scrcpy.Server {version} \
              scid={scid} log_level=info tunnel_forward=true audio=false control=false cleanup=true \
-             send_device_meta=false send_frame_meta=true send_stream_meta=false send_dummy_byte=true video_source=camera {cam_opts} {codec_opts} \
-             video_codec_options=low-latency=1,max-bframes=0"
+             send_device_meta=false send_frame_meta=true send_stream_meta=false send_dummy_byte=true video_source=camera {cam_opts} {codec_opts}{extra_opts}"
         );
 
         let mut server = match no_window(Command::new(&adb_path).args(["-s", serial, "shell", &server_cmd]))
@@ -1096,6 +1142,51 @@ impl VcamManager {
     }
 }
 
+/// Extrae el CLSID `{...}` de la clave `...\Instance\{CLSID}` devuelta por `reg query`.
+fn extract_instance_clsid(out: &str) -> Option<String> {
+    for line in out.lines() {
+        let l = line.trim();
+        if let Some((_, rest)) = l.rsplit_once(r"\Instance\") {
+            let clsid = rest.trim();
+            if clsid.starts_with('{') && clsid.ends_with('}') {
+                return Some(clsid.to_string());
+            }
+        }
+    }
+    None
+}
+
+/// Extrae la ruta tras `REG_SZ` en la salida de `reg query ...\InprocServer32 /ve`
+/// (independiente del idioma de Windows: `(Predeterminado)`, `(Default)`, etc.).
+fn extract_reg_sz_value(out: &str) -> Option<String> {
+    for line in out.lines() {
+        if let Some((_, val)) = line.split_once("REG_SZ") {
+            let path = val.trim().trim_matches('"');
+            if !path.is_empty() {
+                return Some(path.to_string());
+            }
+        }
+    }
+    None
+}
+
+fn should_retry_vcam_compatible(err: &str) -> bool {
+    let low = err.to_ascii_lowercase();
+    if low.contains("camera disconnected")
+        || low.contains("device not found")
+        || low.contains("unauthorized")
+        || low.contains("tiempo de espera agotado")
+        || low.contains("inicio cancelado")
+    {
+        return false;
+    }
+    low.contains("el servidor scrcpy terminó")
+        || low.contains("codec")
+        || low.contains("encoder")
+        || low.contains("configure")
+        || low.contains("mediacodec")
+}
+
 /// Script de PowerShell que registra en silencio los filtros de 64 y 32 bits.
 fn driver_register_script(vendor: &std::path::Path) -> String {
     let quote = |p: &std::path::Path| format!("'{}'", p.to_string_lossy().replace('\'', "''"));
@@ -1119,5 +1210,24 @@ mod driver_tests {
         assert!(s.contains(r"SysWOW64\regsvr32.exe"));
         let odd = super::driver_register_script(std::path::Path::new(r"C:\Program Files\it's"));
         assert!(odd.contains(r"'C:\Program Files\it''s\UnityCaptureFilter64.dll'"));
+    }
+
+    #[test]
+    fn parses_registry_clsid_and_dll_path() {
+        let inst = "\nHKEY_LOCAL_MACHINE\\SOFTWARE\\Classes\\CLSID\\{860BB310-5D01-11d0-BD3B-00A0C911CE86}\\Instance\\{5C2CD55C-92AD-4999-8666-912BD3E70010}\n    FriendlyName    REG_SZ    Unity Video Capture\n";
+        assert_eq!(
+            super::extract_instance_clsid(inst).as_deref(),
+            Some("{5C2CD55C-92AD-4999-8666-912BD3E70010}")
+        );
+        let es = "\nHKEY_LOCAL_MACHINE\\...\\InprocServer32\n    (Predeterminado)    REG_SZ    C:\\Program Files\\scrcpy GUI\\vendor\\UnityCaptureFilter64.dll\n";
+        let en = "\nHKEY_LOCAL_MACHINE\\...\\InprocServer32\n    (Default)    REG_SZ    D:\\Portable\\vendor\\UnityCaptureFilter64.dll\n";
+        assert_eq!(
+            super::extract_reg_sz_value(es).as_deref(),
+            Some(r"C:\Program Files\scrcpy GUI\vendor\UnityCaptureFilter64.dll")
+        );
+        assert_eq!(
+            super::extract_reg_sz_value(en).as_deref(),
+            Some(r"D:\Portable\vendor\UnityCaptureFilter64.dll")
+        );
     }
 }

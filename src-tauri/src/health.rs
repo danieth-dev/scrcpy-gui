@@ -45,11 +45,19 @@ pub fn parse(out: &str) -> Health {
     let mut h = Health::default();
     let mut powered = false;
     let mut status_charging = false;
-    for line in out.lines() {
+    let (thermal_part, battery_part) = match out.split_once("__BATT__") {
+        Some((t, b)) => (t, b),
+        None => (out, out),
+    };
+    for line in thermal_part.lines() {
         let l = line.trim();
         if let Some(v) = l.strip_prefix("Thermal Status:") {
             h.thermal_status = h.thermal_status.or_else(|| v.trim().parse().ok());
-        } else if let Some(v) = l.strip_prefix("level:") {
+        }
+    }
+    for line in battery_part.lines() {
+        let l = line.trim();
+        if let Some(v) = l.strip_prefix("level:") {
             h.battery_level = h.battery_level.or_else(|| v.trim().parse().ok());
         } else if let Some(v) = l.strip_prefix("temperature:") {
             // décimas de grado
@@ -68,8 +76,8 @@ pub fn parse(out: &str) -> Health {
 }
 
 pub async fn read(adb: &Path, serial: &str) -> Result<Health, String> {
-    let cmd = "dumpsys thermalservice | grep -m1 'Thermal Status'; \
-               dumpsys battery | grep -E '^  (level|temperature|status|AC powered|USB powered|Wireless powered): '";
+    // Sin depender de flags de `grep` (Android 5 toolbox): Rust parsea ambas salidas.
+    let cmd = "dumpsys thermalservice 2>/dev/null; echo __BATT__; dumpsys battery 2>/dev/null; true";
     let out = tokio::time::timeout(Duration::from_secs(4), run_adb(adb, &["-s", serial, "shell", cmd]))
         .await
         .map_err(|_| "Tiempo agotado leyendo el estado del teléfono".to_string())??;
@@ -449,6 +457,16 @@ mod tests {
     fn parses_real_output() {
         let p = parse(SAMPLE);
         assert_eq!(p, h(0, 35.6, 16, true));
+    }
+
+    #[test]
+    fn parses_split_output_without_thermalservice() {
+        let raw = "Can't find service: thermalservice\n__BATT__\n  USB powered: false\n  level: 72\n  temperature: 385\n";
+        let p = parse(raw);
+        assert_eq!(p.thermal_status, None);
+        assert_eq!(p.battery_temp_c, Some(38.5));
+        assert_eq!(p.battery_level, Some(72));
+        assert!(!p.charging);
     }
 
     #[test]

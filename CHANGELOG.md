@@ -4,6 +4,22 @@ Todos los cambios notables de **scrcpy GUI** se documentan aquí.
 Formato basado en [Keep a Changelog](https://keepachangelog.com/es-ES/1.1.0/).
 Versionado: [SemVer](https://semver.org/lang/es/).
 
+## [2.1.1] — 2026-12-06
+
+### Añadido
+- **Edición portable (`.zip`) sin instalación:** nuevo script `npm run build:portable` / `build:all` que genera `scrcpy-gui_<versión>_win64-portable.zip` listo para descomprimir en cualquier carpeta y abrir con doble clic en `scrcpy-gui.exe` sin pedir Administrador.
+
+### Compatibilidad con todos los dispositivos Android
+- **Reintento automático en modo compatible:** si un teléfono (Android < 11 o determinados chips MediaTek/Qualcomm) rechaza `low-latency=1,max-bframes=0` o un codificador concreto al arrancar la pantalla o la cámara virtual, la app reintenta automáticamente con el codificador por defecto del dispositivo.
+- **Mejor selección de codificadores hardware:** se evitan variantes especializadas (`.secure`, `.low_power`, `.wfd`, `.dolby`) y se priorizan codificadores estándar `c2.` / `OMX.`.
+- **Cámaras sin resoluciones 16:9:** las tablets y cámaras frontales 4:3 ahora muestran sus resoluciones reales en Ajustes en lugar de una lista vacía.
+- **Shell y pantallas en más marcas y versiones (Android 5–16):** sustituido `printf` por `echo` en la lectura de propiedades ADB, eliminado el uso de flags `grep -E`/`-m1` en el monitor térmico y añadido soporte para `supportedModes`/`DisplayModeRecord` para detectar 90/120 Hz en Pixel, Xiaomi, Motorola y OnePlus.
+- **Verificación real del driver en modo portable:** comprueba que la DLL registrada de «Unity Video Capture» siga existiendo en disco (detectando si se movió la carpeta portable).
+
+### Privacidad y compilación limpia
+- **Binario sin rutas locales:** `scripts/build-release.js` remapea rutas de compilación (`--remap-path-prefix`) y `[profile.release]` activa `strip = true` + `lto = "thin"`, eliminando por completo las rutas de usuario dentro de `scrcpy-gui.exe`.
+- **Tests y comentarios anonimizados:** sustituidas todas las referencias de pruebas a modelos/seriales concretos por identificadores genéricos.
+
 ## [2.1.0] — 2026-12-06
 
 ### Añadido
