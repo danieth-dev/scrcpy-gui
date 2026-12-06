@@ -1,54 +1,82 @@
 # scrcpy GUI
 
-Interfaz gráfica para Windows de [scrcpy](https://github.com/Genymobile/scrcpy). Sirve para ver y controlar tu teléfono **Android** desde el PC y para usar su cámara como **webcam** en Zoom, Meet, Teams, Discord u OBS. Se conecta por cable o por Wi-Fi y no hace falta usar la línea de comandos.
+Controla tu teléfono **Android** desde tu PC con Windows y usa su cámara como **webcam** en Zoom, Meet, Teams, Discord u OBS — **sin instalar ninguna app en el teléfono** y sin tocar la terminal.
 
-> Interfaz independiente y **no oficial**. El motor de vídeo es el scrcpy oficial de Genymobile (Apache-2.0); esta app añade la interfaz, la cámara virtual y el ajuste automático a cada teléfono.
+Funciona por **cable USB** o por **Wi-Fi (escaneando un código QR)**, es gratuita, ligera (~30 MB en reposo) y se adapta automáticamente a lo que tu teléfono puede dar.
 
-![Pantalla de dispositivos](docs/screenshots/dispositivos.png)
+> Interfaz independiente y **no oficial** basada en [scrcpy](https://github.com/Genymobile/scrcpy) de Genymobile (Apache-2.0). Añade interfaz gráfica para Windows, cámara virtual integrada, conexión Wi-Fi con QR y ajuste automático para cada teléfono.
+
+![Pantalla principal de scrcpy GUI](docs/screenshots/dispositivos.png)
+
+---
 
 ## Descarga y uso
 
-Desde la [última versión](https://github.com/danieth-dev/scrcpy-gui/releases/latest) puedes elegir el formato que prefieras:
+Entra a la **[última versión disponible](https://github.com/danieth-dev/scrcpy-gui/releases/latest)** y elige cómo prefieres usarla:
 
-- **Sin instalar (Portable):** descarga `scrcpy-gui_x.y.z_win64-portable.zip`, descomprímelo en cualquier carpeta y haz doble clic en **`scrcpy-gui.exe`**. Abre al instante sin pedir Administrador. *(Si además quieres usar la cámara virtual en Zoom/Meet/OBS, pulsa «Instalar driver» una vez dentro de Ajustes.)*
-- **Instalador:** descarga `scrcpy GUI_x.y.z_x64-setup.exe` y ejecútalo. Instala la app en Windows, crea el acceso directo y registra automáticamente el driver de la cámara virtual **Unity Video Capture**.
+| Opción | Archivo | Para quién es |
+|---|---|---|
+| **Sin instalar (Portable)** | `scrcpy-gui_x.y.z_win64-portable.zip` | Descomprimes en cualquier carpeta y haces doble clic en **`scrcpy-gui.exe`**. Abre al instante sin pedir permisos de Administrador. |
+| **Instalador de Windows** | `scrcpy.GUI_x.y.z_x64-setup.exe` | Instala la app en Windows, crea el acceso directo y deja registrado automáticamente el driver de la cámara virtual. |
 
-En ambos casos ya viene todo incluido (`scrcpy`, `adb` y librerías). Luego solo activa en tu Android la **depuración USB** (o **Depuración inalámbrica** en Android 11+ para escanear el código QR desde la pestaña Wi-Fi).
+Ambos archivos ya traen todo incluido (`scrcpy`, `adb` y librerías). No hace falta descargar nada aparte.
+
+> **Nota de Windows:** al ser un proyecto independiente y gratuito sin certificado comercial, la primera vez puede aparecer el aviso *«Windows protegió su PC»* (SmartScreen). Pulsa **Más información › Ejecutar de todas formas**.
+
+---
+
+## Cómo conectar tu teléfono
+
+### Opción 1: Por cable USB (la más rápida)
+1. En tu Android, activa la **Depuración USB** una sola vez:
+   - Abre **Ajustes › Acerca del teléfono** y toca **7 veces** en *Número de compilación*.
+   - Vuelve atrás, entra en **Opciones de desarrollador** y activa **Depuración USB**.
+2. Enchufa el cable al PC. Si falta permiso, la app te avisará al momento: toca **Permitir siempre desde esta computadora** en tu teléfono.
+3. Pulsa **Ver pantalla**, **Cámara en ventana** o el botón de **Cámara virtual**.
+
+### Opción 2: Sin cable, por Wi-Fi con código QR (Android 11+)
+1. Conecta el PC y el teléfono al mismo Wi-Fi.
+2. En la app, abre la pestaña **Wi-Fi** (verás un código QR en pantalla).
+3. En tu teléfono, entra a **Opciones de desarrollador › Depuración inalámbrica › Vincular dispositivo con código QR** y apunta a la pantalla.
+4. La app vincula y conecta tu teléfono sola, sin escribir direcciones IP ni códigos.
+
+> **Truco para el día a día:** marca *«Permitir siempre en esta red»* en tu Android y añade el acceso directo **Depuración inalámbrica** a la barra de notificaciones. Así tu teléfono se reconectará solo en cuanto esté en tu Wi-Fi.
+
+*(Si tienes Android anterior a 11, también puedes activar el Wi-Fi en un clic enchufando el cable un momento en la pestaña **Wi-Fi › Con cable USB**.)*
+
+---
 
 ## Qué puedes hacer
 
-- **Ver pantalla:** controla el teléfono en una ventana del PC con el ratón y el teclado. Puedes usar la resolución nativa y la frecuencia de refresco real de la pantalla (por ejemplo, 120 Hz).
-- **Cámara en ventana:** muestra la cámara frontal o trasera en una ventana.
-- **Cámara virtual:** el teléfono aparece como la webcam "Unity Video Capture" en cualquier programa de videollamadas o en OBS. No necesita OBS ni otros programas. Llega hasta 4K en H.265 si tu teléfono lo admite.
-- **Ajustes adaptados a tu teléfono:** la app lee las resoluciones, los fps, los formatos de vídeo con aceleración por hardware, el zoom y la linterna de cada cámara y solo te ofrece lo que tu teléfono puede dar.
-- **Perfiles rápidos:** Máxima calidad (automático, por defecto), Normal, Videollamadas, Transmisión y Juegos.
-- **Cambios en vivo:** los ajustes se aplican al momento a lo que tengas abierto, sin cerrar la ventana ni moverla de sitio.
-- **Protección del dispositivo (opcional):** vigila la temperatura y la batería y baja la calidad si el teléfono se calienta. Aunque la desactives, el freno de emergencia sigue activo.
-- **Wi-Fi en 1 paso (código QR + autoconexión):** en Android 11+ escanea el código QR de la app una sola vez —se empareja y conecta solo, sin escribir IPs ni puertos— y se reconecta automáticamente por mDNS cada vez que el teléfono está en tu red. También admite activación en un clic desde cable USB (o automático al enchufar).
-- **Conexión automática opcional:** elige abrir la pantalla o iniciar la cámara virtual nada más conectar el teléfono, e inicia la app oculta en la bandeja al encender Windows.
-- **Reconexión automática** si se corta el cable o el Wi-Fi.
-- **Bandeja del sistema:** al cerrar la ventana, la app sigue en segundo plano con las sesiones abiertas.
-- **Buscar actualizaciones:** desde Ajustes › Acerca de, la app comprueba en GitHub si hay una versión nueva.
+- **Ver y controlar la pantalla:** usa el ratón y el teclado del PC en tu teléfono, con su resolución real y fluidez nativa (60, 90 o 120 Hz).
+- **Usar el teléfono como webcam:** activa la **Cámara virtual** y elige **«Unity Video Capture»** en Zoom, Google Meet, Teams, Discord u OBS. No necesitas OBS ni programas intermedios, y llega hasta 4K si tu cámara lo admite. *(En la edición portable solo hay que pulsar **Instalar driver** una vez en Ajustes › Cámara virtual.)*
+- **Funciona con cualquier marca de Android:** lee las resoluciones, fps, formatos con aceleración por hardware, zoom y linterna de cada teléfono (Samsung, Xiaomi, Motorola, Pixel, OnePlus, etc.) y se adapta sola; si algún modelo rechaza opciones avanzadas, cambia automáticamente a modo compatible.
+- **Perfiles en un clic y cambios en vivo:** elige entre *Máxima calidad* (automático), *Normal*, *Videollamadas*, *Transmisión* o *Juegos*, o ajusta zoom, rotación y linterna al instante sin cerrar la ventana.
+- **Conexión automática opcional:** desde **Ajustes › Comportamiento** puedes hacer que abra la pantalla o la webcam automáticamente nada más conectar el teléfono, que pase a Wi-Fi sola al enchufar el cable, o que arranque oculta en la bandeja al encender Windows.
+- **Cuida tu teléfono:** la protección opcional vigila temperatura y batería, reduce la calidad si se calienta y detiene la cámara ante una emergencia térmica.
+- **Reconexión y bandeja del sistema:** si se mueve el cable o parpadea el Wi-Fi, reconecta sola; al cerrar la ventana con una sesión o webcam abierta, sigue funcionando en segundo plano en la bandeja de Windows.
 
-![Ajustes adaptados al teléfono](docs/screenshots/ajustes.png)
+![Ajustes adaptados a cada teléfono](docs/screenshots/ajustes.png)
 
-## Requisitos
+---
 
-- Windows 10 u 11 de 64 bits, con WebView2 (viene instalado en Windows).
-- Teléfono Android con depuración USB:
-  - Ver pantalla: Android 5.0 o superior.
-  - Cámara en ventana y cámara virtual: Android 12 o superior.
-  - Vincular por Wi-Fi sin cable: Android 11 o superior.
+## Qué necesitas
 
-## Rendimiento
+| Requisito | Detalle |
+|---|---|
+| **PC** | Windows 10 u 11 de 64 bits (WebView2 ya viene en Windows). |
+| **Ver y controlar pantalla** | Cualquier Android 5.0 o superior. |
+| **Conectar por Wi-Fi con QR** | Android 11 o superior. |
+| **Cámara en ventana y Webcam** | Android 12 o superior. |
 
-- **Instalador:** ~12,6 MB, con scrcpy y el driver de la cámara virtual incluidos.
-- **Memoria:** el proceso de la app usa ~30 MB. La interfaz corre en WebView2, el motor web de Windows, que se comparte con el sistema y añade sus propios procesos.
-- **Cámara virtual:** el vídeo se decodifica dentro de la app con las librerías de FFmpeg que trae scrcpy. No usa `ffmpeg.exe` ni hay retraso añadido. Va a 1080p a 30 fps sin perder frames y llega a 4K en H.265.
+---
 
-## Desarrollo
+<details>
+<summary><strong>Para desarrolladores (compilar desde el código fuente)</strong></summary>
 
-Necesitas [Rust 1.80+](https://rustup.rs/), [Node.js 18+](https://nodejs.org/) y el [release oficial de scrcpy para Windows](https://github.com/Genymobile/scrcpy/releases) (`scrcpy-win64-vX.Y.zip`, descomprimido).
+<br>
+
+Necesitas [Rust 1.90+](https://rustup.rs/), [Node.js 18+](https://nodejs.org/) y el [release oficial de scrcpy para Windows](https://github.com/Genymobile/scrcpy/releases) (`scrcpy-win64-vX.Y.zip`, descomprimido).
 
 ```bash
 git clone https://github.com/danieth-dev/scrcpy-gui.git
@@ -58,28 +86,33 @@ npm run vendor:sync -- "C:\ruta\a\scrcpy-win64-vX.Y"
 npm run dev
 ```
 
-Para generar el instalador y la edición portable (`.zip`):
+Para generar el instalador NSIS y la edición portable (`.zip`) sin rutas locales en el binario:
 
 ```bash
 npm run build:all
 ```
 
-Quedan en `src-tauri/target/release/bundle/nsis/scrcpy GUI_<versión>_x64-setup.exe` y `dist/scrcpy-gui_<versión>_win64-portable.zip`.
+Salen en `src-tauri/target/release/bundle/nsis/scrcpy GUI_<versión>_x64-setup.exe` y `dist/scrcpy-gui_<versión>_win64-portable.zip`.
 
-El código Rust está en `src-tauri/src/`:
+**Arquitectura del backend en Rust (`src-tauri/src/`):**
 
 | Archivo | Qué hace |
 |---|---|
-| `scrcpy.rs` | Lanza scrcpy para "Ver pantalla" y "Cámara en ventana" y lo reconecta si se corta. |
-| `vcam.rs` | Cámara virtual: conexión directa con el servidor de scrcpy y envío de imágenes a Unity Capture. |
-| `decoder.rs` | Decodificación de H.264/H.265 con FFmpeg y conversión de color. |
-| `profile.rs` | Lee las capacidades del teléfono y elige la mejor configuración. |
-| `health.rs` | Temperatura y batería del teléfono, y protección del dispositivo. |
-| `adb.rs` | Detección de dispositivos (incluidos pendientes de autorización) y conexión por Wi-Fi. |
-| `mdns.rs` | Emparejamiento Wi-Fi por código QR y autoconexión automática mediante mDNS. |
+| `scrcpy.rs` | Lanza scrcpy para pantalla y cámara en ventana, con fallback compatible y reconexión automática. |
+| `vcam.rs` | Cámara virtual nativa: conecta directo con `scrcpy-server` y envía vídeo a Unity Capture. |
+| `decoder.rs` | Decodificación H.264/H.265 en proceso con las DLL de FFmpeg de scrcpy y conversión YUV→RGBA con SIMD. |
+| `profile.rs` | Lee capacidades reales del teléfono y calcula el mejor perfil para cámara y pantalla. |
+| `health.rs` | Vigila temperatura y batería, y aplica protección térmica con histéresis. |
+| `adb.rs` | Detección de dispositivos (incluidos `unauthorized`), propiedades con caché y conexión Wi-Fi. |
+| `mdns.rs` | Emparejamiento Wi-Fi por código QR y autoconexión automática por mDNS. |
+| `tools.rs` | Localización de herramientas, comprobación de actualizaciones e inicio opcional con Windows. |
 
-Para publicar una versión, sigue [docs/RELEASING.md](docs/RELEASING.md).
+Guía completa de publicación: [docs/RELEASING.md](docs/RELEASING.md) · Historial de cambios: [CHANGELOG.md](CHANGELOG.md).
+
+</details>
+
+---
 
 ## Licencia
 
-Apache License 2.0: ver [LICENSE](LICENSE) y [NOTICE](NOTICE). Los componentes de terceros incluidos en el instalador (scrcpy, FFmpeg, SDL, libusb, adb y Unity Capture) y sus licencias están en [THIRD_PARTY_LICENSES.md](THIRD_PARTY_LICENSES.md).
+Apache License 2.0: ver [LICENSE](LICENSE) y [NOTICE](NOTICE). Los componentes de terceros incluidos (`scrcpy`, FFmpeg, SDL, libusb, `adb` y Unity Capture) y sus licencias están detallados en [THIRD_PARTY_LICENSES.md](THIRD_PARTY_LICENSES.md).
