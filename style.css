@@ -1341,3 +1341,95 @@ dialog.modal[open]::backdrop {
 #ppSummary { white-space: pre-line; }
 
 .chip[hidden] { display: none; }
+
+/* ── Emparejamiento Wi-Fi con QR y detalles manuales ── */
+.qr-card {
+  align-items: center;
+}
+
+.qr-frame {
+  width: 184px;
+  height: 184px;
+  padding: 8px;
+  border-radius: var(--r-md);
+  background: #ffffff;
+  border: 1px solid var(--line-strong);
+  display: grid;
+  place-items: center;
+  flex: none;
+}
+
+.qr-frame img {
+  display: block;
+  width: 168px;
+  height: 168px;
+}
+
+.qr-frame img[hidden] {
+  display: none;
+}
+
+.qr-placeholder {
+  color: var(--bg-base);
+  font-size: 12px;
+  font-weight: 500;
+  text-align: center;
+}
+
+.qr-status-row {
+  display: flex;
+  align-items: center;
+  gap: var(--s2);
+  flex-wrap: wrap;
+}
+
+.qr-status-row .pill {
+  margin-right: 0;
+}
+
+.manual-wifi {
+  padding: var(--s3) var(--s4);
+  background: var(--bg-surface);
+  border: 1px solid var(--line);
+  border-radius: var(--r-lg);
+}
+
+.manual-wifi > summary {
+  cursor: pointer;
+  color: var(--text-2);
+  font-weight: 500;
+  font-size: 13px;
+  user-select: none;
+}
+
+.manual-wifi > summary:hover {
+  color: var(--text);
+}
+
+/* ── Tarjeta de teléfono pendiente de autorización USB ── */
+.device[data-state=unauthorized] {
+  border-color: rgba(245,158,11,.38);
+}
+
+.device[data-state=unauthorized] .thumb {
+  color: var(--warn);
+  border-color: rgba(245,158,11,.35);
+}
+
+.unauth-note {
+  color: var(--text-2);
+  font-size: 12.5px;
+  line-height: 1.45;
+}
+
+.unauth-note b {
+  color: var(--text);
+  font-weight: 600;
+}
+
+@media (max-width: 900px) {
+  .qr-card {
+    flex-direction: column;
+    align-items: flex-start;
+  }
+}

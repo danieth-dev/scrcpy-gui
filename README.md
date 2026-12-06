@@ -24,7 +24,8 @@ El instalador ya trae scrcpy, adb y todo lo necesario. No hay que instalar nada 
 - **Perfiles rápidos:** Máxima calidad (automático, por defecto), Normal, Videollamadas, Transmisión y Juegos.
 - **Cambios en vivo:** los ajustes se aplican al momento a lo que tengas abierto, sin cerrar la ventana ni moverla de sitio.
 - **Protección del dispositivo (opcional):** vigila la temperatura y la batería y baja la calidad si el teléfono se calienta. Aunque la desactives, el freno de emergencia sigue activo.
-- **Wi-Fi:** activa el Wi-Fi con el cable puesto (un clic) o vincúlalo sin cable con un código (Android 11+). Los teléfonos usados aparecen en "Usados recientemente".
+- **Wi-Fi en 1 paso (código QR + autoconexión):** en Android 11+ escanea el código QR de la app una sola vez —se empareja y conecta solo, sin escribir IPs ni puertos— y se reconecta automáticamente por mDNS cada vez que el teléfono está en tu red. También admite activación en un clic desde cable USB (o automático al enchufar).
+- **Conexión automática opcional:** elige abrir la pantalla o iniciar la cámara virtual nada más conectar el teléfono, e inicia la app oculta en la bandeja al encender Windows.
 - **Reconexión automática** si se corta el cable o el Wi-Fi.
 - **Bandeja del sistema:** al cerrar la ventana, la app sigue en segundo plano con las sesiones abiertas.
 - **Buscar actualizaciones:** desde Ajustes › Acerca de, la app comprueba en GitHub si hay una versión nueva.
@@ -74,7 +75,8 @@ El código Rust está en `src-tauri/src/`:
 | `decoder.rs` | Decodificación de H.264/H.265 con FFmpeg y conversión de color. |
 | `profile.rs` | Lee las capacidades del teléfono y elige la mejor configuración. |
 | `health.rs` | Temperatura y batería del teléfono, y protección del dispositivo. |
-| `adb.rs` | Detección de dispositivos y conexión por Wi-Fi. |
+| `adb.rs` | Detección de dispositivos (incluidos pendientes de autorización) y conexión por Wi-Fi. |
+| `mdns.rs` | Emparejamiento Wi-Fi por código QR y autoconexión automática mediante mDNS. |
 
 Para publicar una versión, sigue [docs/RELEASING.md](docs/RELEASING.md).
 

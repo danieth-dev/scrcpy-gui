@@ -268,6 +268,69 @@ pub async fn check_updates() -> UpdateCheckResult {
     }
 }
 
+// ── Inicio automático con Windows (HKCU Run) ──────────────────────────────
+
+const AUTOSTART_KEY: &str = r"HKCU\Software\Microsoft\Windows\CurrentVersion\Run";
+const AUTOSTART_VALUE: &str = "scrcpy GUI";
+
+fn autostart_command(exe: &std::path::Path) -> String {
+    format!("\"{}\" --autostart", exe.to_string_lossy())
+}
+
+fn reg_cmd() -> std::process::Command {
+    let mut cmd = std::process::Command::new("reg.exe");
+    #[cfg(target_os = "windows")]
+    {
+        use std::os::windows::process::CommandExt;
+        cmd.creation_flags(0x0800_0000);
+    }
+    cmd
+}
+
+pub fn get_autostart() -> bool {
+    reg_cmd()
+        .args(["query", AUTOSTART_KEY, "/v", AUTOSTART_VALUE])
+        .output()
+        .map(|o| o.status.success())
+        .unwrap_or(false)
+}
+
+pub fn set_autostart(enabled: bool) -> Result<bool, String> {
+    if enabled {
+        let exe = std::env::current_exe().map_err(|e| format!("No se pudo localizar el ejecutable: {e}"))?;
+        let val = autostart_command(&exe);
+        let out = reg_cmd()
+            .args([
+                "add",
+                AUTOSTART_KEY,
+                "/v",
+                AUTOSTART_VALUE,
+                "/t",
+                "REG_SZ",
+                "/d",
+                &val,
+                "/f",
+            ])
+            .output()
+            .map_err(|e| format!("No se pudo configurar el inicio con Windows: {e}"))?;
+        if out.status.success() {
+            Ok(true)
+        } else {
+            let err = String::from_utf8_lossy(&out.stderr).trim().to_string();
+            Err(if err.is_empty() {
+                "Windows no permitió registrar el inicio automático".into()
+            } else {
+                err
+            })
+        }
+    } else {
+        let _ = reg_cmd()
+            .args(["delete", AUTOSTART_KEY, "/v", AUTOSTART_VALUE, "/f"])
+            .output();
+        Ok(false)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -294,6 +357,15 @@ mod tests {
         assert!(cmp_semver("v2.1.0", "2.0.9") > 0);
         assert_eq!(cmp_semver("v2.0.0", "2.0.0"), 0);
         assert!(cmp_semver("1.9.9", "2.0.0") < 0);
+    }
+
+    #[test]
+    fn formats_autostart_command_with_quotes() {
+        let p = PathBuf::from(r"C:\Program Files\scrcpy GUI\scrcpy-gui.exe");
+        assert_eq!(
+            autostart_command(&p),
+            r#""C:\Program Files\scrcpy GUI\scrcpy-gui.exe" --autostart"#
+        );
     }
 }
 

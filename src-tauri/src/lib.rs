@@ -2,6 +2,7 @@ pub mod adb;
 pub mod commands;
 pub mod decoder;
 pub mod health;
+pub mod mdns;
 pub mod profile;
 pub mod scrcpy;
 pub mod tools;
@@ -15,6 +16,7 @@ use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent}
 use tauri::{AppHandle, Manager};
 
 use crate::commands::*;
+use crate::mdns::QrPairingManager;
 use crate::scrcpy::ScrcpyManager;
 use crate::vcam::VcamManager;
 
@@ -37,9 +39,11 @@ pub fn graceful_exit(app: AppHandle) {
     tauri::async_runtime::spawn(async move {
         let scrcpy = app.state::<ScrcpyManager>().inner().clone();
         let vcam = app.state::<VcamManager>().inner().clone();
+        let qr = app.state::<QrPairingManager>().inner().clone();
         tokio::join!(
             scrcpy.stop_all(),
             vcam.stop_and_wait(Duration::from_secs(2)),
+            qr.cancel(),
         );
         app.exit(0);
     });
@@ -49,6 +53,8 @@ pub fn graceful_exit(app: AppHandle) {
 pub fn run() {
     let scrcpy_manager = ScrcpyManager::new();
     let vcam_manager = VcamManager::new();
+    let qr_manager = QrPairingManager::new();
+    let start_hidden = std::env::args().any(|a| a == "--autostart");
 
     tauri::Builder::default()
         .plugin(tauri_plugin_single_instance::init(|app, _args, _cwd| {
@@ -60,9 +66,10 @@ pub fn run() {
         }))
         .manage(scrcpy_manager)
         .manage(vcam_manager)
+        .manage(qr_manager)
         .manage(crate::health::HealthMonitor::new())
 
-        .setup(|app| {
+        .setup(move |app| {
             if cfg!(debug_assertions) {
                 app.handle().plugin(
                     tauri_plugin_log::Builder::default()
@@ -126,9 +133,11 @@ pub fn run() {
                 if let Some(icon) = app.default_window_icon() {
                     let _ = window.set_icon(icon.clone());
                 }
-                let _ = window.show();
-                let _ = window.unminimize();
-                let _ = window.set_focus();
+                if !start_hidden {
+                    let _ = window.show();
+                    let _ = window.unminimize();
+                    let _ = window.set_focus();
+                }
             }
 
             Ok(())
@@ -157,6 +166,10 @@ pub fn run() {
             adb_connect,
             adb_disconnect,
             adb_enable_tcpip,
+            wifi_qr_start,
+            wifi_qr_cancel,
+            get_autostart,
+            set_autostart,
             scrcpy_launch,
             scrcpy_stop,
             scrcpy_get_sessions,

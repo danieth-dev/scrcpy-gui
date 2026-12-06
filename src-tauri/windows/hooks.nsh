@@ -18,4 +18,5 @@
     ExecWait '"$WINDIR\System32\regsvr32.exe" /u /s "$INSTDIR\vendor\UnityCaptureFilter64.dll"'
   IfFileExists "$INSTDIR\vendor\UnityCaptureFilter32.dll" 0 +2
     ExecWait '"$WINDIR\SysWOW64\regsvr32.exe" /u /s "$INSTDIR\vendor\UnityCaptureFilter32.dll"'
+  DeleteRegValue HKCU "Software\Microsoft\Windows\CurrentVersion\Run" "scrcpy GUI"
 !macroend

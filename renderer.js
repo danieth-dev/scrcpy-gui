@@ -9,6 +9,7 @@
   // ── 1. Estado de la Aplicación ─────────────────────────────────────
   const state = {
     devices: [],
+    discoveredWifi: [],
     sessions: {},         // serial -> { serial, mode, startedAt, resolution, fps, pid }
     vcam: { running: false, serial: null, isDriverInstalled: false, fps: 0, startedAt: null, resolution: null, profile: null },
     selectedDevice: null,
@@ -49,6 +50,14 @@
   const btnRefreshEmpty = $('btnRefreshEmpty');
 
   // Wi-Fi
+  const wifiQrImg = $('wifiQrImg');
+  const wifiQrLoading = $('wifiQrLoading');
+  const wifiQrStatusPill = $('wifiQrStatusPill');
+  const wifiQrStatusText = $('wifiQrStatusText');
+  const btnRefreshQr = $('btnRefreshQr');
+  const manualWifiDetails = $('manualWifiDetails');
+  const discoveredWifiBlock = $('discoveredWifiBlock');
+  const discoveredWifiList = $('discoveredWifiList');
   const usbDeviceSelect = $('usbDeviceSelect');
   const btnEnableTcpip = $('btnEnableTcpip');
   const pairEndpoint = $('pairEndpoint');
@@ -84,6 +93,9 @@
   const chkStayAwake = $('stayAwake');
   const chkScreenOff = $('screenOff');
   const chkProtection = $('deviceProtection');
+  const autoActionRadios = $$('input[name="autoConnectAction"]');
+  const chkAutoWifiOnUsb = $('autoWifiOnUsb');
+  const chkAutostart = $('autostart');
   const btnCheckUpdates = $('btnCheckUpdates');
   const btnOpenGithub = $('btnOpenGithub');
   const btnResetSettings = $('btnResetSettings');
@@ -127,6 +139,8 @@
       cameraZoom: 1,
       cameraTorch: false,
       deviceProtection: true,
+      autoConnectAction: 'none', // 'none' | 'mirror' | 'vcam'
+      autoWifiOnUsb: false,
     };
   }
 
@@ -261,16 +275,34 @@
   }
 
   // ── 6. Navegación por Pestañas ─────────────────────────────────────
+  let currentView = 'devices';
+
+  function switchView(targetView) {
+    if (!targetView) return;
+    const prevView = currentView;
+    currentView = targetView;
+
+    navButtons.forEach((b) => {
+      if (b.dataset.view === targetView) {
+        b.setAttribute('aria-current', 'page');
+      } else {
+        b.removeAttribute('aria-current');
+      }
+    });
+    views.forEach((v) => {
+      v.hidden = v.dataset.view !== targetView;
+    });
+
+    if (targetView === 'wifi') {
+      startWifiQr();
+    } else if (prevView === 'wifi' && window.api.wifiQrCancel) {
+      window.api.wifiQrCancel();
+    }
+  }
+
   function setupNavigation() {
     navButtons.forEach((btn) => {
-      btn.addEventListener('click', () => {
-        const targetView = btn.dataset.view;
-        navButtons.forEach((b) => b.removeAttribute('aria-current'));
-        btn.setAttribute('aria-current', 'page');
-        views.forEach((v) => {
-          v.hidden = v.dataset.view !== targetView;
-        });
-      });
+      btn.addEventListener('click', () => switchView(btn.dataset.view));
     });
   }
 
@@ -320,7 +352,7 @@
         : '';
       const rec = !!(state.reconnecting || {})[dev.serial];
       return [
-        dev.serial, dev.brand, dev.model, dev.isWifi ? 1 : 0, dev.androidVersion, dev.batteryLevel,
+        dev.serial, dev.state || 'device', dev.brand, dev.model, dev.isWifi ? 1 : 0, dev.androidVersion, dev.batteryLevel,
         s ? `S:${s.mode}:${s.resolution}:${s.fps}` : '',
         vcam ? `V:${state.vcam.resolution || ''}` : '',
         hKey, rec ? 1 : 0,
@@ -360,6 +392,39 @@
     viewDevices.classList.remove('is-empty');
 
     devices.forEach((dev) => {
+      if (dev.state === 'unauthorized') {
+        const card = document.createElement('article');
+        card.className = 'device';
+        card.dataset.serial = dev.serial;
+        card.dataset.state = 'unauthorized';
+        card.dataset.live = 'false';
+        card.innerHTML = `
+          <div class="device-top">
+            <div class="thumb"><svg class="ico"><use href="#i-warn"/></svg></div>
+            <div>
+              <h3>Permiso pendiente en el teléfono</h3>
+              <span class="serial mono">${escHtml(dev.serial)}</span>
+            </div>
+          </div>
+          <div class="meta">
+            <span class="chip">
+              <svg class="ico"><use href="${dev.isWifi ? '#i-wifi' : '#i-usb'}"/></svg>
+              ${dev.isWifi ? 'Wi-Fi' : 'USB'}
+            </span>
+            <span class="chip temp warm">Esperando autorización</span>
+          </div>
+          <p class="unauth-note">Desbloquea tu Android, marca <b>«Permitir siempre desde esta computadora»</b> y toca <b>Permitir</b>.</p>
+          <div class="actions">
+            <button type="button" class="btn btn-recheck">
+              <svg class="ico"><use href="#i-refresh"/></svg>Volver a comprobar
+            </button>
+          </div>
+        `;
+        card.querySelector('.btn-recheck').addEventListener('click', () => refreshDevices());
+        devicesList.appendChild(card);
+        return;
+      }
+
       const isRunning = !!state.sessions[dev.serial];
       const isVcamRunning = !!(state.vcam && state.vcam.running && state.vcam.serial === dev.serial);
       const session = state.sessions[dev.serial] || {};
@@ -459,7 +524,7 @@
     const currentVal = usbDeviceSelect.value;
     usbDeviceSelect.innerHTML = '<option value="">Elige un teléfono conectado por cable</option>';
 
-    const usbDevs = state.devices.filter((d) => !d.isWifi);
+    const usbDevs = state.devices.filter((d) => !d.isWifi && (!d.state || d.state === 'device'));
     usbDevs.forEach((d) => {
       const opt = document.createElement('option');
       opt.value = d.serial;
@@ -1012,6 +1077,85 @@
         }
       });
     }
+
+    if (btnRefreshQr) {
+      btnRefreshQr.addEventListener('click', () => startWifiQr());
+    }
+  }
+
+  let qrRequestSeq = 0;
+
+  function setQrStatus(pillState, text) {
+    if (wifiQrStatusPill) wifiQrStatusPill.dataset.state = pillState;
+    if (wifiQrStatusText) wifiQrStatusText.textContent = text;
+  }
+
+  async function startWifiQr() {
+    if (!window.api.wifiQrStart) return;
+    const seq = ++qrRequestSeq;
+    if (wifiQrImg) wifiQrImg.hidden = true;
+    if (wifiQrLoading) {
+      wifiQrLoading.hidden = false;
+      wifiQrLoading.textContent = 'Generando QR…';
+    }
+    setQrStatus('ok', 'Preparando código QR…');
+
+    const res = await window.api.wifiQrStart();
+    if (seq !== qrRequestSeq) return;
+
+    if (!res || !res.ok || !res.qrDataUrl) {
+      if (wifiQrLoading) wifiQrLoading.textContent = 'No disponible';
+      setQrStatus('error', res?.error || 'No se pudo generar el QR');
+      if (manualWifiDetails) manualWifiDetails.open = true;
+      return;
+    }
+
+    if (wifiQrImg) {
+      wifiQrImg.src = res.qrDataUrl;
+      wifiQrImg.hidden = false;
+    }
+    if (wifiQrLoading) wifiQrLoading.hidden = true;
+
+    if (res.mdnsAvailable === false) {
+      setQrStatus('warn', 'Descubrimiento mDNS inactivo; usa la conexión manual abajo.');
+      if (manualWifiDetails) manualWifiDetails.open = true;
+    } else {
+      setQrStatus('ok', 'Esperando escaneo…');
+    }
+  }
+
+  function renderDiscoveredWifi() {
+    if (!discoveredWifiBlock || !discoveredWifiList) return;
+    const list = state.discoveredWifi || [];
+    discoveredWifiList.innerHTML = '';
+    if (!list.length) {
+      discoveredWifiBlock.hidden = true;
+      return;
+    }
+    discoveredWifiBlock.hidden = false;
+
+    list.forEach((svc) => {
+      const div = document.createElement('div');
+      div.className = 'recent-item';
+      div.innerHTML = `
+        <svg class="ico"><use href="#i-wifi"/></svg>
+        <b>${escHtml(svc.name)}</b>
+        <span class="mono">${escHtml(svc.endpoint)}</span>
+        <button type="button" class="btn btn-primary btn-reconnect">Conectar</button>
+      `;
+      div.querySelector('.btn-reconnect').addEventListener('click', async () => {
+        showToast(`Conectando a ${svc.endpoint}…`, 'info');
+        const res = await window.api.connectWifi(svc.host, svc.port);
+        if (res.ok) {
+          showToast('Conectado por Wi-Fi', 'success');
+          await refreshDevices();
+          switchView('devices');
+        } else {
+          showToast(`No se pudo conectar: ${res.error || res.message}`, 'error');
+        }
+      });
+      discoveredWifiList.appendChild(div);
+    });
   }
 
   // ── 14. Ajustes y Presets ─────────────────────────────────────────
@@ -1038,6 +1182,37 @@
     [chkTorch, chkNoAudio, chkStayAwake, chkScreenOff, chkProtection].forEach((c) => {
       if (c) c.addEventListener('change', commitSettingsFromUI);
     });
+
+    // Preferencias de automatización (no reinician sesiones activas)
+    const saveAutomation = () => {
+      const checkedAction = [...autoActionRadios].find((r) => r.checked);
+      state.settings.autoConnectAction = checkedAction ? checkedAction.value : 'none';
+      state.settings.autoWifiOnUsb = chkAutoWifiOnUsb ? chkAutoWifiOnUsb.checked : false;
+      saveSettings();
+    };
+    autoActionRadios.forEach((r) => r.addEventListener('change', saveAutomation));
+    if (chkAutoWifiOnUsb) chkAutoWifiOnUsb.addEventListener('change', saveAutomation);
+
+    if (chkAutostart && window.api.getAutostart && window.api.setAutostart) {
+      window.api.getAutostart().then((res) => {
+        if (res && res.ok) chkAutostart.checked = !!res.enabled;
+      }).catch(() => {});
+      chkAutostart.addEventListener('change', async () => {
+        const want = chkAutostart.checked;
+        chkAutostart.disabled = true;
+        const res = await window.api.setAutostart(want);
+        chkAutostart.disabled = false;
+        if (res && res.ok) {
+          chkAutostart.checked = !!res.enabled;
+          showToast(res.enabled
+            ? 'scrcpy GUI arrancará en la bandeja al iniciar Windows'
+            : 'Inicio automático con Windows desactivado', 'info');
+        } else {
+          chkAutostart.checked = !want;
+          showToast(res?.error || 'No se pudo cambiar el inicio con Windows', 'error');
+        }
+      });
+    }
 
     // Presets rápidos
     presetRadios.forEach((p) => {
@@ -1127,6 +1302,8 @@
     if (chkStayAwake) chkStayAwake.checked = !!s.stayAwake;
     if (chkScreenOff) chkScreenOff.checked = !!s.screenOff;
     if (chkProtection) chkProtection.checked = s.deviceProtection !== false;
+    autoActionRadios.forEach((r) => { r.checked = r.value === (s.autoConnectAction || 'none'); });
+    if (chkAutoWifiOnUsb) chkAutoWifiOnUsb.checked = !!s.autoWifiOnUsb;
   }
 
   function commitSettingsFromUI() {
@@ -1153,6 +1330,8 @@
       stayAwake: chkStayAwake ? chkStayAwake.checked : true,
       screenOff: chkScreenOff ? chkScreenOff.checked : true,
       deviceProtection: chkProtection ? chkProtection.checked : true,
+      autoConnectAction: getRadioVal(autoActionRadios, 'none'),
+      autoWifiOnUsb: chkAutoWifiOnUsb ? chkAutoWifiOnUsb.checked : false,
     };
 
     saveSettings();
@@ -1607,14 +1786,79 @@
     }
   }
 
-  // ── 16. Actualización Periódica de Dispositivos ────────────────────
+  // ── 16. Actualización Periódica de Dispositivos y Automatización ───
   let lastPreviewSerial = null;
+  const seenOnlineKeys = new Set();
+  const autoWifiDone = new Set();
+  const autoActionBusy = new Set();
+
+  function deviceStableKey(dev) {
+    return dev.hardwareSerial || dev.ip || dev.serial;
+  }
+
+  async function autoEnableWifiForDevice(dev) {
+    const res = await window.api.enableTcpip(dev.serial);
+    if (res && res.ok && res.ip) {
+      const conn = await window.api.connectWifi(res.ip, '5555');
+      if (conn && conn.ok) {
+        showToast(`Wi-Fi activado en ${dev.model || dev.serial}. Ya puedes quitar el cable.`, 'success');
+        refreshDevices();
+      }
+    }
+  }
+
+  function handleNewOnlineDevices(devices) {
+    const online = (devices || []).filter((d) => !d.state || d.state === 'device');
+    const currentKeys = new Set(online.map(deviceStableKey));
+    const currentUsbKeys = new Set(online.filter((d) => !d.isWifi).map(deviceStableKey));
+
+    // Limpiar claves desconectadas para volver a actuar en la próxima reconexión.
+    for (const k of [...seenOnlineKeys]) {
+      if (!currentKeys.has(k)) seenOnlineKeys.delete(k);
+    }
+    for (const k of [...autoWifiDone]) {
+      if (!currentUsbKeys.has(k)) autoWifiDone.delete(k);
+    }
+
+    const action = state.settings.autoConnectAction || 'none';
+    const wantAutoWifi = !!state.settings.autoWifiOnUsb;
+
+    online.forEach((dev) => {
+      const key = deviceStableKey(dev);
+      const isNew = !seenOnlineKeys.has(key);
+      seenOnlineKeys.add(key);
+
+      // 1. Pasar a Wi-Fi automáticamente al enchufar por USB (una vez por conexión).
+      if (wantAutoWifi && !dev.isWifi && !autoWifiDone.has(key)) {
+        const alreadyHasWifi = online.some((other) => other.isWifi && deviceStableKey(other) === key);
+        autoWifiDone.add(key);
+        if (!alreadyHasWifi) {
+          autoEnableWifiForDevice(dev).catch(() => {});
+        }
+      }
+
+      if (!isNew || action === 'none' || autoActionBusy.has(key)) return;
+
+      // 2. Acción automática al conectar (Pantalla o Cámara virtual).
+      if (action === 'mirror' && !state.sessions[dev.serial]) {
+        autoActionBusy.add(key);
+        launchSession(dev.serial, 'mirror').finally(() => autoActionBusy.delete(key));
+      } else if (action === 'vcam' && !state.vcam.running && state.vcam.isDriverInstalled) {
+        autoActionBusy.add(key);
+        toggleVirtualCam(dev.serial).finally(() => autoActionBusy.delete(key));
+      }
+    });
+  }
+
   async function refreshDevices() {
     try {
       const res = await window.api.getDevices();
       if (res.ok) {
         state.devices = res.devices || [];
+        state.discoveredWifi = res.discoveredWifi || [];
         renderDeviceCards();
+        renderDiscoveredWifi();
+        handleNewOnlineDevices(state.devices);
         const dev = previewDevice();
         const serial = dev ? dev.serial : null;
         if (serial !== lastPreviewSerial) {
@@ -1671,6 +1915,30 @@
       });
     }
 
+    if (window.api.onWifiQrStatus) {
+      window.api.onWifiQrStatus((ev) => {
+        if (!ev) return;
+        const st = ev.state;
+        if (st === 'pairing' || st === 'connecting') {
+          setQrStatus('warn', ev.message || 'Conectando…');
+        } else if (st === 'connected') {
+          setQrStatus('ok', ev.message || '¡Conectado por Wi-Fi!');
+          showToast('Teléfono conectado por Wi-Fi mediante código QR', 'success');
+          refreshDevices();
+          if (currentView === 'wifi') switchView('devices');
+        } else if (st === 'paired') {
+          setQrStatus('ok', ev.message || 'Teléfono vinculado');
+          showToast(ev.message || 'Teléfono vinculado', 'info');
+          refreshDevices();
+        } else if (st === 'expired') {
+          setQrStatus('warn', ev.message || 'El QR caducó');
+        } else if (st === 'error') {
+          setQrStatus('error', ev.message || 'Error vinculando con QR');
+          showToast(ev.message || 'Error vinculando con QR', 'error');
+        }
+      });
+    }
+
     if (window.api.onVcamStopped) {
       window.api.onVcamStopped((info) => {
         const wasRunning = state.vcam.running;
@@ -1703,6 +1971,8 @@
 
     if (btnRescan) btnRescan.addEventListener('click', refreshDevices);
     if (btnRefreshEmpty) btnRefreshEmpty.addEventListener('click', refreshDevices);
+    const btnOpenWifiQr = $('btnOpenWifiQr');
+    if (btnOpenWifiQr) btnOpenWifiQr.addEventListener('click', () => switchView('wifi'));
     if (btnStopAll) btnStopAll.addEventListener('click', stopAllSessions);
 
     renderRecents();

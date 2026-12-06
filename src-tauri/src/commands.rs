@@ -2,6 +2,7 @@ use std::collections::HashSet;
 use tauri::{AppHandle, State, Window};
 
 use crate::adb::{self, DevicesResult, SimpleResult};
+use crate::mdns::{QrPairingManager, QrStartResult};
 use crate::scrcpy::{LaunchResult, ScrcpyManager, ScrcpyOptions};
 use crate::tools::{self, AppInfo, ToolsStatus, UpdateCheckResult};
 use crate::health::{self, HealthMonitor};
@@ -87,6 +88,39 @@ pub async fn adb_disconnect(serial: String) -> Result<SimpleResult, String> {
 #[tauri::command]
 pub async fn adb_enable_tcpip(serial: String) -> Result<SimpleResult, String> {
     Ok(adb::enable_tcpip(&serial).await)
+}
+
+#[tauri::command]
+pub async fn wifi_qr_start(
+    app: AppHandle,
+    qr: State<'_, QrPairingManager>,
+) -> Result<QrStartResult, String> {
+    Ok(qr.start(app).await)
+}
+
+#[tauri::command]
+pub async fn wifi_qr_cancel(qr: State<'_, QrPairingManager>) -> Result<serde_json::Value, String> {
+    qr.cancel().await;
+    Ok(serde_json::json!({ "ok": true }))
+}
+
+#[tauri::command]
+pub async fn get_autostart() -> Result<serde_json::Value, String> {
+    let enabled = tokio::task::spawn_blocking(tools::get_autostart)
+        .await
+        .unwrap_or(false);
+    Ok(serde_json::json!({ "ok": true, "enabled": enabled }))
+}
+
+#[tauri::command]
+pub async fn set_autostart(enabled: bool) -> Result<serde_json::Value, String> {
+    let res = tokio::task::spawn_blocking(move || tools::set_autostart(enabled))
+        .await
+        .map_err(|e| e.to_string())?;
+    match res {
+        Ok(state) => Ok(serde_json::json!({ "ok": true, "enabled": state })),
+        Err(e) => Ok(serde_json::json!({ "ok": false, "error": e })),
+    }
 }
 
 #[tauri::command]

@@ -4,6 +4,17 @@ Todos los cambios notables de **scrcpy GUI** se documentan aquí.
 Formato basado en [Keep a Changelog](https://keepachangelog.com/es-ES/1.1.0/).
 Versionado: [SemVer](https://semver.org/lang/es/).
 
+## [2.1.0] — 2026-12-06
+
+### Añadido
+- **Emparejamiento Wi-Fi por código QR (Android 11+):** la pestaña Wi-Fi genera un código QR estándar (`WIFI:T:ADB;...`); al escanearlo desde *Depuración inalámbrica › Vincular dispositivo con código QR*, la app detecta el teléfono por mDNS, lo vincula y lo conecta automáticamente sin escribir IPs ni puertos. El formulario manual queda plegado como respaldo.
+- **Autoconexión Wi-Fi por mDNS:** los teléfonos ya vinculados con *Depuración inalámbrica* activa se detectan y reconectan solos aunque Android cambie de puerto, respetando los dispositivos desconectados manualmente (que además aparecen con su puerto actual en «Detectados en tu Wi-Fi»).
+- **Detección de dispositivos `unauthorized`:** si falta aceptar el aviso «Permitir depuración USB» al enchufar por primera vez, aparece una tarjeta clara indicando cómo autorizar el PC en lugar de mostrar la pantalla vacía.
+- **Automatización en Ajustes › Comportamiento:**
+  - **Al conectar un teléfono:** elegir entre *Nada*, *Pantalla* o *Webcam* para iniciar automáticamente al enchufar el cable o reconectar por Wi-Fi.
+  - **Pasar a Wi-Fi al conectar por cable:** activa el Wi-Fi al enchufar por USB para poder retirar el cable de inmediato.
+  - **Iniciar con Windows (en la bandeja):** opción sin permisos de Administrador (`HKCU\...\Run` con `--autostart`, limpia al desinstalar) que arranca la app oculta en segundo plano sin destello de ventana.
+
 ## [2.0.1] — 2026-12-03
 
 ### Añadido

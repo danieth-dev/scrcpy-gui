@@ -68,13 +68,18 @@
     getAppInfo:     () => invoke('get_app_info'),
     checkUpdates:   () => invoke('check_updates'),
     openExternal:   (url) => invoke('open_external', { url }),
+    getAutostart:   () => invoke('get_autostart'),
+    setAutostart:   (enabled) => invoke('set_autostart', { enabled }),
 
     // ── ADB & Conectividad ─────────────────────────────────────────
-    getDevices:   () => invoke('adb_get_devices'),
-    pairWifi:     (host, port, code) => invoke('adb_pair', { host, port, code }),
-    connectWifi:  (ip, port) => invoke('adb_connect', { ip, port: String(port) }),
-    disconnect:   (serial)   => invoke('adb_disconnect', { serial }),
-    enableTcpip:  (serial)   => invoke('adb_enable_tcpip', { serial }),
+    getDevices:     () => invoke('adb_get_devices'),
+    pairWifi:       (host, port, code) => invoke('adb_pair', { host, port, code }),
+    connectWifi:    (ip, port) => invoke('adb_connect', { ip, port: String(port) }),
+    disconnect:     (serial)   => invoke('adb_disconnect', { serial }),
+    enableTcpip:    (serial)   => invoke('adb_enable_tcpip', { serial }),
+    wifiQrStart:    ()         => invoke('wifi_qr_start'),
+    wifiQrCancel:   ()         => invoke('wifi_qr_cancel'),
+    onWifiQrStatus: (cb)       => listenEvent('wifi:qr-status', cb),
 
     // ── scrcpy Core ────────────────────────────────────────────────
     launchScrcpy: (serial, options) => invoke('scrcpy_launch', { serial, options }),

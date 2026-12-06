@@ -81,11 +81,13 @@ pub struct DeviceInfo {
     pub ip: String,
 }
 
-#[derive(Debug, Serialize, Deserialize)]
+#[derive(Debug, Serialize)]
 pub struct DevicesResult {
     pub ok: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub devices: Option<Vec<DeviceInfo>>,
+    #[serde(rename = "discoveredWifi", skip_serializing_if = "Option::is_none")]
+    pub discovered_wifi: Option<Vec<crate::mdns::MdnsService>>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub error: Option<String>,
 }
@@ -307,12 +309,20 @@ pub async fn describe_device(serial: &str, state: &str) -> DeviceInfo {
 pub async fn get_devices(active_scrcpy_serials: HashSet<String>) -> DevicesResult {
     let mut output = match run_adb(["devices"], DEFAULT_TIMEOUT_MS).await {
         Ok(out) => out,
-        Err(e) => return DevicesResult { ok: false, devices: None, error: Some(e) },
+        Err(e) => {
+            return DevicesResult {
+                ok: false,
+                devices: None,
+                discovered_wifi: None,
+                error: Some(e),
+            };
+        }
     };
 
-    let parse_lines = |raw: &str| -> (Vec<String>, Vec<String>) {
+    let parse_lines = |raw: &str| -> (Vec<String>, Vec<String>, Vec<String>) {
         let mut online = Vec::new();
         let mut offline_wifi = Vec::new();
+        let mut unauthorized = Vec::new();
         for line in raw.lines().skip(1) {
             let trimmed = line.trim();
             if trimmed.is_empty() || trimmed.starts_with('*') {
@@ -329,23 +339,26 @@ pub async fn get_devices(active_scrcpy_serials: HashSet<String>) -> DevicesResul
             let st = parts.get(1).copied().unwrap_or("");
             if st == "device" {
                 online.push(s.to_string());
+            } else if st == "unauthorized" {
+                unauthorized.push(s.to_string());
             } else if st == "offline" && is_wifi_serial(s) {
                 offline_wifi.push(s.to_string());
             }
         }
-        (online, offline_wifi)
+        (online, offline_wifi, unauthorized)
     };
 
-    let (mut serials, mut offline_wifi) = parse_lines(&output);
+    let (mut serials, mut offline_wifi, mut unauthorized) = parse_lines(&output);
 
     // Si solo hay dispositivos WiFi offline, intentar reconectarlos
     if serials.is_empty() && !offline_wifi.is_empty() {
         adb_quiet(["reconnect", "offline"], 4000).await;
         if let Ok(new_out) = run_adb(["devices"], DEFAULT_TIMEOUT_MS).await {
             output = new_out;
-            let (new_serials, new_offline) = parse_lines(&output);
+            let (new_serials, new_offline, new_unauth) = parse_lines(&output);
             serials = new_serials;
             offline_wifi = new_offline;
+            unauthorized = new_unauth;
         }
     }
 
@@ -357,6 +370,20 @@ pub async fn get_devices(active_scrcpy_serials: HashSet<String>) -> DevicesResul
                 adb_quiet(["disconnect", &off_clone], 3000).await;
             });
         }
+    }
+
+    // Autoconexión Wi-Fi por mDNS (cada ~8 s): detecta teléfonos ya vinculados
+    // aunque Android haya cambiado de puerto y los conecta automáticamente.
+    let initial_ips: HashSet<String> = serials
+        .iter()
+        .filter_map(|s| re_leading_ip().captures(s).and_then(|c| c.get(1)).map(|m| m.as_str().to_string()))
+        .collect();
+    if crate::mdns::auto_connect_discovered(&serials, &initial_ips).await
+        && let Ok(new_out) = run_adb(["devices"], DEFAULT_TIMEOUT_MS).await
+    {
+        let (new_serials, _, new_unauth) = parse_lines(&new_out);
+        serials = new_serials;
+        unauthorized = new_unauth;
     }
 
     // Limpiar entradas de caché de dispositivos que ya no están conectados
@@ -408,7 +435,7 @@ pub async fn get_devices(active_scrcpy_serials: HashSet<String>) -> DevicesResul
         }
     }
 
-    let devices: Vec<DeviceInfo> = raw_devices
+    let mut devices: Vec<DeviceInfo> = raw_devices
         .into_iter()
         .filter(|d| {
             if !d.is_wifi {
@@ -428,9 +455,41 @@ pub async fn get_devices(active_scrcpy_serials: HashSet<String>) -> DevicesResul
         })
         .collect();
 
+    // Teléfonos conectados por USB/Wi-Fi pero pendientes de aceptar «Permitir depuración USB»
+    for u in unauthorized {
+        devices.push(DeviceInfo {
+            serial: u.clone(),
+            model: "Teléfono Android".to_string(),
+            brand: String::new(),
+            android_version: String::new(),
+            battery_level: String::new(),
+            is_wifi: is_wifi_serial(&u),
+            state: "unauthorized".to_string(),
+            hardware_serial: String::new(),
+            ip: String::new(),
+        });
+    }
+
+    // Servicios Wi-Fi mDNS detectados que aún no están conectados (p. ej. tras desconectar manualmente)
+    let online_ips: HashSet<&str> = devices
+        .iter()
+        .filter(|d| d.state == "device" && !d.ip.is_empty())
+        .map(|d| d.ip.as_str())
+        .collect();
+    let discovered_wifi: Vec<crate::mdns::MdnsService> = crate::mdns::cached_discovered_connect_services()
+        .into_iter()
+        .filter(|svc| {
+            !online_ips.contains(svc.host.as_str())
+                && !devices
+                    .iter()
+                    .any(|d| d.serial == svc.endpoint || d.serial.starts_with(&svc.name))
+        })
+        .collect();
+
     DevicesResult {
         ok: true,
         devices: Some(devices),
+        discovered_wifi: Some(discovered_wifi),
         error: None,
     }
 }
@@ -455,6 +514,7 @@ pub async fn pair_wifi(host: &str, port: &str, code: &str) -> SimpleResult {
     }
 
     let target = format!("{h}:{p_num}");
+    crate::mdns::clear_manually_disconnected(h);
     let out = run_adb(["pair", &target, &c], 30000).await;
     let text = match out {
         Ok(t) => t,
@@ -494,6 +554,7 @@ pub async fn connect_wifi(ip: &str, port: &str) -> SimpleResult {
     }
 
     let target = format!("{i}:{p_num}");
+    crate::mdns::clear_manually_disconnected(i);
     let out = run_adb(["connect", &target], 15000).await;
     let text = match out {
         Ok(t) => t,
@@ -514,6 +575,7 @@ pub async fn disconnect(serial: &str) -> SimpleResult {
     if !is_valid_serial(serial) {
         return SimpleResult { ok: false, message: None, error: Some("Serial no válido".into()), serial: None, ip: None };
     }
+    crate::mdns::mark_manually_disconnected(serial);
     match run_adb(["disconnect", serial], DEFAULT_TIMEOUT_MS).await {
         Ok(out) => SimpleResult { ok: true, message: Some(out), error: None, serial: None, ip: None },
         Err(e) => SimpleResult { ok: false, message: None, error: Some(e), serial: None, ip: None },
