@@ -295,24 +295,38 @@ pub struct CameraDumpExtras {
     pub high_speed: Vec<((u32, u32), Vec<u32>)>,
 }
 
-/// Extrae el ID de cámara de una cabecera de información estática de `dumpsys media.camera`,
-/// p. ej. `== Camera device 0 static info: ==`, `Device 1 static info:`, `Camera 0 static information:`.
+/// Extrae el ID de cámara de una cabecera de información estática de `dumpsys media.camera`:
+/// - HAL AIDL/HIDL (Android 13–17): `== Camera HAL device device@1.1/internal/0 (v1.2) static information: ==`
+/// - AOSP clásico: `== Camera device 0 static info: ==`, `Device 1 static info:`, `Camera 0 static information:`
 fn extract_static_camera_id(line: &str) -> Option<String> {
     let low = line.to_ascii_lowercase();
-    if low.contains("dynamic") {
+    if low.contains("dynamic") || low.contains("provider") {
         return None;
     }
     let pos = low.find("static info").or_else(|| low.find("static information"))?;
     let before = line[..pos].trim();
+
+    for tok in before.split_whitespace() {
+        if let Some(rest) = tok.strip_prefix("device@")
+            && let Some(id) = rest.rsplit('/').next()
+        {
+            let clean = id.trim_matches(|c: char| !c.is_ascii_alphanumeric() && c != '_' && c != '-');
+            if !clean.is_empty() {
+                return Some(clean.to_string());
+            }
+        }
+    }
+
     let tok = before
         .split_whitespace()
-        .last()?
+        .rev()
+        .find(|t| !t.starts_with('(') && !t.ends_with(')'))?
         .trim_matches(|c: char| !c.is_ascii_alphanumeric() && c != '_' && c != '-');
     if tok.is_empty() {
         return None;
     }
     let tok_low = tok.to_ascii_lowercase();
-    if matches!(tok_low.as_str(), "camera" | "device" | "service" | "physical" | "logical") {
+    if matches!(tok_low.as_str(), "camera" | "device" | "service" | "physical" | "logical" | "hal") {
         return None;
     }
     Some(tok.to_string())
@@ -1643,6 +1657,38 @@ Device 1 static info:
         assert!(cam0.size_max_fps.contains(&((1920, 1080), 60)));
         assert!(cam0.size_max_fps.contains(&((640, 480), 30)));
         // High-speed sólo incluye rangos fijos [fps, fps].
+        assert!(cam0.high_speed.contains(&((1920, 1080), vec![60])));
+        assert!(cam0.high_speed.contains(&((1280, 720), vec![120])));
+        let cam1 = extras.get("1").expect("camera 1");
+        assert!(cam1.size_max_fps.contains(&((1920, 1080), 30)));
+    }
+
+    #[test]
+    fn parses_modern_aidl_hal_dumpsys_format() {
+        let aidl = "\
+== Camera Provider HAL android.hardware.camera.provider.ICameraProvider/internal/0-0 (v2.0, remote) static info: 2 devices: ==
+== Camera HAL device device@1.1/internal/0 (v1.2) static information: ==
+      android.control.availableHighSpeedVideoConfigurations (10023): int32[15]
+        [1920 1080 30 60 ]
+        [2 1920 1080 60 ]
+        [60 2 1280 720 ]
+        [120 120 4 ]
+      android.scaler.availableMinFrameDurations (d000b): int64[8]
+        [34 3840 ]
+        [2160 33331760 ]
+        [34 1920 ]
+        [1080 16665880 ]
+== Camera HAL device device@1.1/internal/0 (v1.2) dumpState: ==
+== Camera HAL device device@1.1/internal/1 (v1.2) static information: ==
+      android.scaler.availableMinFrameDurations (d000b): int64[4]
+        [34 1920 ]
+        [1080 33331760 ]
+";
+        let extras = parse_camera_dumpsys(aidl);
+        assert_eq!(extras.len(), 2);
+        let cam0 = extras.get("0").expect("camera 0");
+        assert!(cam0.size_max_fps.contains(&((3840, 2160), 30)));
+        assert!(cam0.size_max_fps.contains(&((1920, 1080), 60)));
         assert!(cam0.high_speed.contains(&((1920, 1080), vec![60])));
         assert!(cam0.high_speed.contains(&((1280, 720), vec![120])));
         let cam1 = extras.get("1").expect("camera 1");
