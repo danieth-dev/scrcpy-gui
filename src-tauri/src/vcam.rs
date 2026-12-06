@@ -494,6 +494,31 @@ async fn reconnect_task(
     let _ = app.emit("vcam:stopped", serde_json::json!({ "serial": serial, "error": msg }));
 }
 
+fn schedule_fps_fallback(
+    mgr: VcamManager,
+    serial: String,
+    request: ProfileRequest,
+    app: AppHandle,
+    started_at_ms: u64,
+) {
+    tokio::spawn(async move {
+        match Box::pin(mgr.start_inner(serial.clone(), request, app.clone(), Some(started_at_ms))).await {
+            Ok(p) => {
+                let _ = app.emit(
+                    "vcam:reconnected",
+                    serde_json::json!({ "serial": serial, "profile": p }),
+                );
+            }
+            Err(e) => {
+                let _ = app.emit(
+                    "vcam:stopped",
+                    serde_json::json!({ "serial": serial, "error": e }),
+                );
+            }
+        }
+    });
+}
+
 // ── Gestor ────────────────────────────────────────────────────────────────
 
 struct StartBundle {
@@ -614,13 +639,32 @@ impl VcamManager {
         request: &ProfileRequest,
         cancel: &AtomicBool,
     ) -> Result<StartBundle, String> {
-        match Self::start_setup_attempt(serial, request, cancel, false).await {
-            Ok(b) => Ok(b),
-            Err(e) if !cancel.load(Ordering::SeqCst) && should_retry_vcam_compatible(&e) => {
-                Self::start_setup_attempt(serial, request, cancel, true).await
+        let mut last_err = match Self::start_setup_attempt(serial, request, cancel, false).await {
+            Ok(b) => return Ok(b),
+            Err((e, failed_prof)) => {
+                // Si el intento a >30 fps (normal o alta velocidad) falló al abrir la cámara,
+                // bajar automáticamente a 30 fps y recordarlo para este tamaño/teléfono.
+                if !cancel.load(Ordering::SeqCst)
+                    && let Some(p) = failed_prof.as_deref().filter(|p| p.fps > 30)
+                    && profile::should_retry_lower_fps(&e)
+                {
+                    profile::mark_fps_unsupported(serial, p);
+                    match Self::start_setup_attempt(serial, request, cancel, false).await {
+                        Ok(b) => return Ok(b),
+                        Err((e2, _)) => e2,
+                    }
+                } else {
+                    e
+                }
             }
-            Err(e) => Err(e),
+        };
+        if !cancel.load(Ordering::SeqCst) && should_retry_vcam_compatible(&last_err) {
+            match Self::start_setup_attempt(serial, request, cancel, true).await {
+                Ok(b) => return Ok(b),
+                Err((e, _)) => last_err = e,
+            }
         }
+        Err(last_err)
     }
 
     async fn start_setup_attempt(
@@ -628,24 +672,24 @@ impl VcamManager {
         request: &ProfileRequest,
         cancel: &AtomicBool,
         compatible: bool,
-    ) -> Result<StartBundle, String> {
-        let check_cancel = || -> Result<(), String> {
+    ) -> Result<StartBundle, (String, Option<Box<ResolvedProfile>>)> {
+        let check_cancel = || -> Result<(), (String, Option<Box<ResolvedProfile>>)> {
             if cancel.load(Ordering::SeqCst) {
-                Err("Inicio cancelado".into())
+                Err(("Inicio cancelado".into(), None))
             } else {
                 Ok(())
             }
         };
 
-        let t = profile::tools()?;
+        let t = profile::tools().map_err(|e| (e, None))?;
         let adb_path = t.adb.clone();
         let scrcpy_dir = t
             .scrcpy
             .parent()
             .map(|d| d.to_path_buf())
-            .ok_or("Ruta de scrcpy no válida")?;
+            .ok_or_else(|| ("Ruta de scrcpy no válida".to_string(), None))?;
         // Decodificador en proceso con las DLL de FFmpeg que trae scrcpy.
-        decoder::available(&scrcpy_dir)?;
+        decoder::available(&scrcpy_dir).map_err(|e| (e, None))?;
         check_cancel()?;
 
         // Ajustes de la UI -> configuración que este teléfono soporta (mismo
@@ -657,22 +701,26 @@ impl VcamManager {
             prof.encoder = None;
         }
         check_cancel()?;
-        // 1 hilo = mínima latencia (sobra hasta 1080p: ~110 fps). En 1440p/4K,
-        // 2 hilos (1 frame más de latencia) para ir holgado.
-        let decode_threads = if prof.width.max(prof.height) > 1920 { 2 } else { 1 };
+        // 1 hilo = mínima latencia hasta 1080p@30. En >1080p o >30 fps (p. ej. 1080p@60),
+        // 2 hilos para decodificar holgado sin descartar frames.
+        let decode_threads = if prof.width.max(prof.height) > 1920 || prof.fps > 30 { 2 } else { 1 };
 
-        let version = scrcpy_version(&t.scrcpy).await?;
+        let version = scrcpy_version(&t.scrcpy).await.map_err(|e| (e, Some(Box::new(prof.clone()))))?;
         check_cancel()?;
         let scid = format!("{:08x}", random_scid());
-        let port = free_local_port()?;
+        let port = free_local_port().map_err(|e| (e, Some(Box::new(prof.clone()))))?;
         let server_local_str = t.server.to_string_lossy().to_string();
 
         // 1. Subir el servidor y abrir el túnel.
-        run_adb(&adb_path, &["-s", serial, "push", &server_local_str, DEVICE_SERVER_PATH]).await?;
+        run_adb(&adb_path, &["-s", serial, "push", &server_local_str, DEVICE_SERVER_PATH])
+            .await
+            .map_err(|e| (e, Some(Box::new(prof.clone()))))?;
         check_cancel()?;
         let fwd_local = format!("tcp:{port}");
         let fwd_remote = format!("localabstract:scrcpy_{scid}");
-        run_adb(&adb_path, &["-s", serial, "forward", &fwd_local, &fwd_remote]).await?;
+        run_adb(&adb_path, &["-s", serial, "forward", &fwd_local, &fwd_remote])
+            .await
+            .map_err(|e| (e, Some(Box::new(prof.clone()))))?;
 
         let cleanup_fwd = || {
             let adb = adb_path.clone();
@@ -747,7 +795,7 @@ impl VcamManager {
             Ok(c) => c,
             Err(e) => {
                 cleanup_fwd().await;
-                return Err(format!("Error lanzando el servidor scrcpy: {e}"));
+                return Err((format!("Error lanzando el servidor scrcpy: {e}"), Some(Box::new(prof))));
             }
         };
         let server_log: SharedLog = Arc::default();
@@ -764,7 +812,7 @@ impl VcamManager {
             Err(e) => {
                 let _ = server.kill().await;
                 cleanup_fwd().await;
-                return Err(e);
+                return Err((e, Some(Box::new(prof))));
             }
         };
 
@@ -774,7 +822,7 @@ impl VcamManager {
             Err(e) => {
                 let _ = server.kill().await;
                 cleanup_fwd().await;
-                return Err(e);
+                return Err((e, Some(Box::new(prof))));
             }
         };
         // Socket bloqueante para el hilo de decodificación; un clon permite
@@ -788,7 +836,7 @@ impl VcamManager {
             Err(e) => {
                 let _ = server.kill().await;
                 cleanup_fwd().await;
-                return Err(format!("Error preparando el socket de vídeo: {e}"));
+                return Err((format!("Error preparando el socket de vídeo: {e}"), Some(Box::new(prof))));
             }
         };
 
@@ -798,7 +846,7 @@ impl VcamManager {
             Err(e) => {
                 let _ = server.kill().await;
                 cleanup_fwd().await;
-                return Err(e);
+                return Err((e, Some(Box::new(prof))));
             }
         };
 
@@ -904,15 +952,20 @@ impl VcamManager {
         // 6. Supervisor: bombea datos y limpia todo cuando algo termina.
         let mgr = self.clone();
         let started = Instant::now();
+        let started_at_ms = keep_started_at.unwrap_or_else(now_ms);
+        let prof_for_sup = prof.clone();
         tokio::spawn(async move {
             // Hilo dedicado: socket -> decodificar -> RGBA -> memoria Unity.
             let app_t = app.clone();
             let serial_t = serial.clone();
+            let got_frame = Arc::new(AtomicBool::new(false));
+            let got_frame_w = got_frame.clone();
             let mut worker = tokio::task::spawn_blocking(move || {
                 let mut sent = 0u64;
                 let mut decoded = 0u64;
                 let mut window_start = Instant::now();
                 let res = decoder::run_stream(sock, &mut dec, |w, h, rgba| {
+                    got_frame_w.store(true, Ordering::Relaxed);
                     if sender.send_frame(w as i32, h as i32, rgba) {
                         sent += 1;
                     }
@@ -964,7 +1017,15 @@ impl VcamManager {
             let _ = server.kill().await;
             let _ = run_adb(&adb_path, &["-s", &serial, "forward", "--remove", &fwd_local]).await;
 
-            let will_reconnect = !quiet.load(Ordering::SeqCst)
+            // Si el túnel abrió pero la cámara a >30 fps murió antes de entregar un solo
+            // frame (p. ej. `Camera disconnected` en high-speed), bajar a 30 fps al vuelo.
+            let will_fallback_fps = !quiet.load(Ordering::SeqCst)
+                && !got_frame.load(Ordering::Relaxed)
+                && prof_for_sup.fps > 30
+                && error.as_deref().is_some_and(profile::should_retry_lower_fps);
+
+            let will_reconnect = !will_fallback_fps
+                && !quiet.load(Ordering::SeqCst)
                 && error
                     .as_ref()
                     .is_some_and(|err| started.elapsed() > RECONNECT_MIN_UPTIME && !err.contains("Camera disconnected"));
@@ -974,7 +1035,7 @@ impl VcamManager {
                 if st.session.as_ref().map(|s| s.generation) == Some(generation) {
                     st.session = None;
                 }
-                st.last_error = error.clone();
+                st.last_error = if will_fallback_fps { None } else { error.clone() };
                 let rc = if will_reconnect {
                     let cancel = Arc::new(AtomicBool::new(false));
                     st.reconnecting = Some(cancel.clone());
@@ -987,7 +1048,20 @@ impl VcamManager {
             };
             let _ = done_tx.send(true);
 
-            if !quiet.load(Ordering::SeqCst) {
+            if will_fallback_fps {
+                profile::mark_fps_unsupported(&serial, &prof_for_sup);
+                let _ = app.emit(
+                    "device:alert",
+                    serde_json::json!({
+                        "serial": serial,
+                        "message": format!(
+                            "Este teléfono rechazó {} fps a {}×{}; cambiando automáticamente a 30 fps…",
+                            prof_for_sup.fps, prof_for_sup.width, prof_for_sup.height
+                        )
+                    }),
+                );
+                schedule_fps_fallback(mgr, serial, request, app, started_at_ms);
+            } else if !quiet.load(Ordering::SeqCst) {
                 // Corte inesperado tras funcionar un rato (cable, cargador,
                 // Wi-Fi): reconectar solo en vez de dejar la cámara caída.
                 if let (Some(err), Some(cancel)) = (error.clone(), reconnect_cancel) {

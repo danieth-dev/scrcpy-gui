@@ -501,7 +501,7 @@ h1 {
   gap: var(--s2);
 }
 
-.actions .btn-primary, .actions .btn-danger {
+.actions .btn-primary, .actions .btn-danger:not(.btn-icon) {
   flex: 1;
 }
 
@@ -616,12 +616,120 @@ h1 {
   height: 22px;
 }
 
-.is-empty .empty {
-  display: block;
+.is-empty .empty,
+.is-empty .connect-hub {
+  display: grid;
 }
 
 .is-empty .grid, .is-empty .alert, .is-empty .list {
   display: none;
+}
+
+/* ── Vista unificada de conexión (Wi-Fi QR + USB) ── */
+.connect-hub {
+  display: none;
+  gap: var(--s4);
+  max-width: 1040px;
+}
+
+.connect-grid {
+  display: grid;
+  grid-template-columns: minmax(0, 1.35fr) minmax(0, 1fr);
+  gap: var(--s4);
+  align-items: stretch;
+}
+
+.connect-grid > #wifiQrSlot {
+  display: flex;
+}
+
+.connect-grid > #wifiQrSlot > .qr-card {
+  width: 100%;
+}
+
+.connect-usb {
+  flex-direction: column;
+  gap: var(--s4);
+}
+
+.connect-usb-head {
+  display: flex;
+  align-items: center;
+  gap: var(--s3);
+}
+
+.usb-steps {
+  list-style: none;
+  padding: 0;
+  display: grid;
+  gap: var(--s3);
+}
+
+.usb-steps li {
+  display: flex;
+  align-items: flex-start;
+  gap: var(--s3);
+  color: var(--text-2);
+  font-size: 12.5px;
+  line-height: 1.45;
+}
+
+.usb-steps b {
+  display: block;
+  color: var(--text);
+  font-weight: 600;
+  margin-bottom: 1px;
+}
+
+.connect-usb-foot {
+  margin-top: auto;
+  display: flex;
+  gap: var(--s2);
+}
+
+.connect-extras {
+  max-width: 1040px;
+}
+
+.manual-wifi-body {
+  display: grid;
+  gap: var(--s4);
+  margin-top: var(--s4);
+  padding-top: var(--s4);
+  border-top: 1px solid var(--line);
+}
+
+.manual-step {
+  display: flex;
+  align-items: flex-start;
+  gap: var(--s3);
+}
+
+.manual-step + .manual-step {
+  padding-top: var(--s4);
+  border-top: 1px solid var(--line);
+}
+
+.manual-step h4 {
+  font-size: 13.5px;
+  font-weight: 600;
+  display: flex;
+  align-items: center;
+  gap: var(--s2);
+}
+
+dialog.modal.modal-wide {
+  width: min(92vw, 680px);
+}
+
+#wifiModalBody .qr-card {
+  background: transparent;
+  border: 0;
+  padding: 0;
+}
+
+#wifiModalBody .manual-wifi {
+  background: var(--bg-inset);
 }
 
 .alert {
@@ -1340,7 +1448,8 @@ dialog.modal[open]::backdrop {
 .seg input:disabled + span { cursor: not-allowed; }
 #ppSummary { white-space: pre-line; }
 
-.chip[hidden] { display: none; }
+.chip[hidden],
+.btn[hidden] { display: none; }
 
 /* ── Emparejamiento Wi-Fi con QR y detalles manuales ── */
 .qr-card {
@@ -1427,7 +1536,13 @@ dialog.modal[open]::backdrop {
   font-weight: 600;
 }
 
-@media (max-width: 900px) {
+@media (max-width: 980px) {
+  .connect-grid {
+    grid-template-columns: 1fr;
+  }
+}
+
+@media (max-width: 640px) {
   .qr-card {
     flex-direction: column;
     align-items: flex-start;

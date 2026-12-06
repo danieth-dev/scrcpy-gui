@@ -122,6 +122,10 @@ pub struct CameraInfo {
     /// Modo alta velocidad: (tamaño, fps disponibles).
     #[serde(rename = "highSpeed")]
     pub high_speed: Vec<((u32, u32), Vec<u32>)>,
+    /// Techo real de fps por tamaño según `availableMinFrameDurations`
+    /// (`dumpsys media.camera`, formato PRIVATE=34 o respaldo YUV_420_888=35).
+    #[serde(rename = "sizeMaxFps", default, skip_serializing_if = "Vec::is_empty")]
+    pub size_max_fps: Vec<((u32, u32), u32)>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -239,6 +243,260 @@ fn caps_cache() -> &'static Mutex<HashMap<String, DeviceCaps>> {
     CACHE.get_or_init(Default::default)
 }
 
+/// Combinaciones `(serial, camera_id, width, height)` en las que >30 fps falló en
+/// tiempo de ejecución (p. ej. `Camera disconnected`): se limita a 30 fps para no
+/// repetir el fallo en ese teléfono.
+type RejectedFpsKey = (String, String, u32, u32);
+
+fn rejected_fps_cache() -> &'static Mutex<HashMap<RejectedFpsKey, u32>> {
+    static CACHE: OnceLock<Mutex<HashMap<RejectedFpsKey, u32>>> = OnceLock::new();
+    CACHE.get_or_init(Default::default)
+}
+
+/// Registra que esta resolución en esta cámara rechazó `prof.fps` (>30) al arrancar
+/// y la limita a 30 fps para los siguientes intentos y para la UI.
+pub fn mark_fps_unsupported(serial: &str, prof: &ResolvedProfile) {
+    if prof.fps <= 30 {
+        return;
+    }
+    let cam_id = prof.camera_id.clone().unwrap_or_else(|| prof.facing.clone());
+    rejected_fps_cache()
+        .lock()
+        .unwrap()
+        .insert((serial.to_string(), cam_id, prof.width, prof.height), 30);
+}
+
+fn rejected_fps_cap(serial: Option<&str>, cam: &CameraInfo, size: (u32, u32)) -> Option<u32> {
+    let serial = serial?;
+    let map = rejected_fps_cache().lock().unwrap();
+    map.get(&(serial.to_string(), cam.id.clone(), size.0, size.1))
+        .or_else(|| map.get(&(serial.to_string(), cam.facing.clone(), size.0, size.1)))
+        .copied()
+}
+
+/// ¿El error de arranque sugiere que la cámara rechazó 60 fps / modo alta velocidad
+/// (y no un problema de conexión/permiso de ADB)?
+pub fn should_retry_lower_fps(err: &str) -> bool {
+    let low = err.to_ascii_lowercase();
+    !(low.contains("device not found")
+        || low.contains("unauthorized")
+        || low.contains("offline")
+        || low.contains("no such device")
+        || low.contains("inicio cancelado"))
+}
+
+// ── Metadatos por tamaño desde `dumpsys media.camera` ────────────────────
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct CameraDumpExtras {
+    /// Techo de fps por resolución según `availableMinFrameDurations`.
+    pub size_max_fps: Vec<((u32, u32), u32)>,
+    /// Configuraciones de alta velocidad por resolución con rango fijo `[fps, fps]`.
+    pub high_speed: Vec<((u32, u32), Vec<u32>)>,
+}
+
+/// Extrae el ID de cámara de una cabecera de información estática de `dumpsys media.camera`,
+/// p. ej. `== Camera device 0 static info: ==`, `Device 1 static info:`, `Camera 0 static information:`.
+fn extract_static_camera_id(line: &str) -> Option<String> {
+    let low = line.to_ascii_lowercase();
+    if low.contains("dynamic") {
+        return None;
+    }
+    let pos = low.find("static info").or_else(|| low.find("static information"))?;
+    let before = line[..pos].trim();
+    let tok = before
+        .split_whitespace()
+        .last()?
+        .trim_matches(|c: char| !c.is_ascii_alphanumeric() && c != '_' && c != '-');
+    if tok.is_empty() {
+        return None;
+    }
+    let tok_low = tok.to_ascii_lowercase();
+    if matches!(tok_low.as_str(), "camera" | "device" | "service" | "physical" | "logical") {
+        return None;
+    }
+    Some(tok.to_string())
+}
+
+fn parse_i64_tokens(line: &str) -> Vec<i64> {
+    line.split(|c: char| !c.is_ascii_digit() && c != '-')
+        .filter_map(|s| if s.is_empty() || s == "-" { None } else { s.parse::<i64>().ok() })
+        .collect()
+}
+
+/// Interpreta `adb shell dumpsys media.camera` para obtener:
+/// 1) `android.scaler.availableMinFrameDurations` → fps máximos reales por resolución
+///    (formato `34` = `PRIVATE` usado por `MediaCodec`, con respaldo `35` = `YUV_420_888`).
+/// 2) `android.control.availableHighSpeedVideoConfigurations` → pares exactos
+///    `(tamaño, fps)` en modo alta velocidad (corrige el listado global de `scrcpy`).
+pub fn parse_camera_dumpsys(out: &str) -> HashMap<String, CameraDumpExtras> {
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum Sec {
+        None,
+        MinDurations,
+        HighSpeed(usize),
+    }
+
+    struct Acc {
+        fmt34: HashMap<(u32, u32), u32>,
+        fmt35: HashMap<(u32, u32), u32>,
+        hs: HashMap<(u32, u32), Vec<u32>>,
+        buf: Vec<i64>,
+    }
+
+    let mut per_cam: HashMap<String, Acc> = HashMap::new();
+    let mut current_cam: Option<String> = None;
+    let mut sec = Sec::None;
+
+    let flush = |cam_id: &Option<String>, sec: Sec, per_cam: &mut HashMap<String, Acc>| {
+        let Some(id) = cam_id.as_deref() else { return };
+        let Some(acc) = per_cam.get_mut(id) else { return };
+        match sec {
+            Sec::MinDurations => {
+                for &[fmt, w, h, dur_ns] in acc.buf.as_chunks::<4>().0 {
+                    if (fmt != 34 && fmt != 35) || w <= 0 || h <= 0 || dur_ns <= 0 {
+                        continue;
+                    }
+                    let fps = ((1_000_000_000.0 / dur_ns as f64).round() as u32).clamp(1, 240);
+                    let key = (w as u32, h as u32);
+                    let map = if fmt == 34 { &mut acc.fmt34 } else { &mut acc.fmt35 };
+                    map.entry(key).and_modify(|e| *e = (*e).max(fps)).or_insert(fps);
+                }
+            }
+            Sec::HighSpeed(stride_hint) => {
+                let stride = if stride_hint > 0 {
+                    stride_hint
+                } else if acc.buf.len() % 5 == 0 {
+                    5
+                } else if acc.buf.len() % 4 == 0 {
+                    4
+                } else {
+                    5
+                };
+                for chunk in acc.buf.chunks_exact(stride) {
+                    let (w, h, fmin, fmax) = (chunk[0], chunk[1], chunk[2], chunk[3]);
+                    if w <= 0 || h <= 0 || fmin <= 0 || fmax < fmin || fmax > 480 {
+                        continue;
+                    }
+                    // scrcpy fija `CONTROL_AE_TARGET_FPS_RANGE = [fps, fps]`: sólo un rango
+                    // fijo (`fmin == fmax`) es usable de forma fiable en alta velocidad.
+                    if fmin == fmax {
+                        let list = acc.hs.entry((w as u32, h as u32)).or_default();
+                        let fps = fmax as u32;
+                        if !list.contains(&fps) {
+                            list.push(fps);
+                        }
+                    }
+                }
+            }
+            Sec::None => {}
+        }
+        acc.buf.clear();
+    };
+
+    for raw in out.lines() {
+        let line = raw.trim();
+        if line.is_empty() {
+            continue;
+        }
+        if let Some(id) = extract_static_camera_id(line) {
+            flush(&current_cam, sec, &mut per_cam);
+            sec = Sec::None;
+            per_cam.entry(id.clone()).or_insert_with(|| Acc {
+                fmt34: HashMap::new(),
+                fmt35: HashMap::new(),
+                hs: HashMap::new(),
+                buf: Vec::new(),
+            });
+            current_cam = Some(id);
+            continue;
+        }
+        if line.starts_with("==") || line.to_ascii_lowercase().contains("dynamic info") {
+            flush(&current_cam, sec, &mut per_cam);
+            sec = Sec::None;
+            current_cam = None;
+            continue;
+        }
+
+        if current_cam.is_none() {
+            continue;
+        }
+
+        if line.contains("android.scaler.availableMinFrameDurations") {
+            flush(&current_cam, sec, &mut per_cam);
+            sec = Sec::MinDurations;
+            continue;
+        }
+        if line.contains("android.control.availableHighSpeedVideoConfigurations") {
+            flush(&current_cam, sec, &mut per_cam);
+            let hint = if line.contains("[4 x") || line.contains("[4x") {
+                4
+            } else if line.contains("[5 x") || line.contains("[5x") {
+                5
+            } else {
+                0
+            };
+            sec = Sec::HighSpeed(hint);
+            continue;
+        }
+
+        if sec != Sec::None {
+            if line.starts_with('[') {
+                if let Some(id) = current_cam.as_deref()
+                    && let Some(acc) = per_cam.get_mut(id)
+                {
+                    acc.buf.extend(parse_i64_tokens(line));
+                }
+            } else {
+                // Comienza otra etiqueta de metadatos u otra sección.
+                flush(&current_cam, sec, &mut per_cam);
+                sec = Sec::None;
+            }
+        }
+    }
+    flush(&current_cam, sec, &mut per_cam);
+
+    let mut result = HashMap::new();
+    for (id, acc) in per_cam {
+        let mut merged_fps: HashMap<(u32, u32), u32> = acc.fmt35;
+        for (sz, fps) in acc.fmt34 {
+            merged_fps.insert(sz, fps);
+        }
+        let mut size_max_fps: Vec<((u32, u32), u32)> = merged_fps.into_iter().collect();
+        size_max_fps.sort_by_key(|&((w, h), _)| std::cmp::Reverse(w as u64 * h as u64));
+
+        let mut high_speed: Vec<((u32, u32), Vec<u32>)> = acc
+            .hs
+            .into_iter()
+            .map(|(sz, mut fps)| {
+                fps.sort_unstable();
+                (sz, fps)
+            })
+            .collect();
+        high_speed.sort_by_key(|&((w, h), _)| std::cmp::Reverse(w as u64 * h as u64));
+
+        if !size_max_fps.is_empty() || !high_speed.is_empty() {
+            result.insert(id, CameraDumpExtras { size_max_fps, high_speed });
+        }
+    }
+    result
+}
+
+/// Incorpora las duraciones por tamaño y configuraciones de alta velocidad de
+/// `dumpsys media.camera` en `DeviceCaps`.
+pub fn merge_camera_dumpsys(caps: &mut DeviceCaps, extras: &HashMap<String, CameraDumpExtras>) {
+    for cam in &mut caps.cameras {
+        if let Some(ex) = extras.get(&cam.id) {
+            if !ex.size_max_fps.is_empty() {
+                cam.size_max_fps = ex.size_max_fps.clone();
+            }
+            if !ex.high_speed.is_empty() {
+                cam.high_speed = ex.high_speed.clone();
+            }
+        }
+    }
+}
+
 fn parse_size(s: &str) -> Option<(u32, u32)> {
     let (w, h) = s.trim().split_once('x')?;
     Some((w.trim().parse().ok()?, h.trim().parse().ok()?))
@@ -289,7 +547,15 @@ pub fn parse_caps(out: &str) -> DeviceCaps {
                 .and_then(|(_, r)| r.split_once(']'))
                 .and_then(|(l, _)| l.split(',').nth(1))
                 .and_then(|m| m.trim().parse::<f32>().ok());
-            cameras.push(CameraInfo { id, facing, sizes: vec![], fps, zoom_max, high_speed: vec![] });
+            cameras.push(CameraInfo {
+                id,
+                facing,
+                sizes: vec![],
+                fps,
+                zoom_max,
+                high_speed: vec![],
+                size_max_fps: vec![],
+            });
             continue;
         }
 
@@ -356,6 +622,19 @@ pub async fn device_caps(serial: &str) -> Result<DeviceCaps, String> {
     {
         caps.display = parse_display(&out);
     }
+    // Matriz real resolución → fps (availableMinFrameDurations + high-speed por tamaño).
+    // Si un Android antiguo o fabricante bloquea `dumpsys media.camera`, sigue funcionando
+    // con el listado de `scrcpy --list-camera-sizes`.
+    if !caps.cameras.is_empty()
+        && let Ok(Ok(dump)) = tokio::time::timeout(
+            Duration::from_secs(5),
+            run_adb(&t.adb, &["-s", serial, "shell", "dumpsys media.camera"]),
+        )
+        .await
+    {
+        let extras = parse_camera_dumpsys(&dump);
+        merge_camera_dumpsys(&mut caps, &extras);
+    }
     if caps.cameras.is_empty() && caps.encoders.is_empty() {
         return Err("El dispositivo no informó cámaras ni codificadores".into());
     }
@@ -365,6 +644,7 @@ pub async fn device_caps(serial: &str) -> Result<DeviceCaps, String> {
 
 pub fn forget_device(serial: &str) {
     caps_cache().lock().unwrap().remove(serial);
+    rejected_fps_cache().lock().unwrap().retain(|k, _| k.0 != serial);
 }
 
 // ── Resolución de perfil ──────────────────────────────────────────────────
@@ -516,7 +796,82 @@ fn label(h: u32) -> String {
     }
 }
 
+/// Opciones de fps válidas para un tamaño concreto de cámara:
+/// `(normal_fps, high_speed_fps)`.
+///
+/// - `normal_fps`: fps de `cam.fps` (≤ 60) compatibles con `size_max_fps` y sin rechazos previos.
+/// - `high_speed_fps`: incluye `60` sólo si el modo normal no llega a 60 fps y esta
+///   resolución concreta soporta 60 fps en `high_speed` (nunca 120/240 automático).
+fn fps_choices_for_size(
+    serial: Option<&str>,
+    cam: &CameraInfo,
+    size: (u32, u32),
+) -> (Vec<u32>, Vec<u32>) {
+    let mut base: Vec<u32> = cam.fps.iter().copied().filter(|&f| f <= 60).collect();
+    if base.is_empty() {
+        base = cam.fps.clone();
+    }
+    base.sort_unstable();
+    base.dedup();
+
+    let dump_cap = cam
+        .size_max_fps
+        .iter()
+        .find(|&&(s, _)| s == size || (s.0 == size.1 && s.1 == size.0))
+        .map(|&(_, f)| f);
+    let rej_cap = rejected_fps_cap(serial, cam, size);
+    let cap = match (dump_cap, rej_cap) {
+        (Some(a), Some(b)) => Some(a.min(b)),
+        (a, b) => a.or(b),
+    };
+
+    let mut normal: Vec<u32> = base
+        .iter()
+        .copied()
+        .filter(|&f| cap.is_none_or(|c| f <= c))
+        .collect();
+    if normal.is_empty() && !base.is_empty() {
+        normal.push(base[0]);
+    }
+
+    let mut hs = Vec::new();
+    if !normal.contains(&60) && rej_cap.is_none_or(|c| c >= 60) {
+        let has_hs_60 = cam
+            .high_speed
+            .iter()
+            .any(|(s, list)| *s == size && list.contains(&60));
+        if has_hs_60 {
+            hs.push(60);
+        }
+    }
+
+    (normal, hs)
+}
+
+/// Mayor resolución 16:9 (altura) en la que esta cámara sí soporta 60 fps.
+fn best_60_height_for_cam(serial: Option<&str>, cam: &CameraInfo) -> Option<u32> {
+    cam.sizes
+        .iter()
+        .copied()
+        .filter(|&(w, h)| is_16_9(w, h) && w <= 3840 && (360..=2160).contains(&h))
+        .filter(|&sz| {
+            let (normal, hs) = fps_choices_for_size(serial, cam, sz);
+            normal.contains(&60) || hs.contains(&60)
+        })
+        .map(|(_, h)| h)
+        .max()
+}
+
 pub fn resolve(caps: Option<&DeviceCaps>, req: &ProfileRequest, target: Target) -> ResolvedProfile {
+    resolve_for_device(None, caps, req, target)
+}
+
+pub fn resolve_for_device(
+    serial: Option<&str>,
+    caps: Option<&DeviceCaps>,
+    req: &ProfileRequest,
+    target: Target,
+) -> ResolvedProfile {
     let mut notes = Vec::new();
 
     let want_facing = match req.facing.as_deref() {
@@ -603,24 +958,7 @@ pub fn resolve(caps: Option<&DeviceCaps>, req: &ProfileRequest, target: Target) 
             &caps.cameras[0]
         });
 
-    // 2. Alta velocidad: NO se usa automáticamente. Varios fabricantes anuncian
-    //    120/240 fps pero cierran la cámara al abrir una sesión de alta velocidad
-    //    desde fuera de su app nativa ("Camera disconnected"). Fiabilidad primero:
-    //    se queda en el máximo de fps normales.
-    let high_speed = false;
-    let mut fps = 0u32;
-    let normal_max = cam.fps.iter().copied().max().unwrap_or(30);
-    if is_max {
-        // Lo máximo fiable de esta cámara (con protección nivel 2, ≤24).
-        want_fps = if throttle >= 2 { normal_max.min(24) } else { normal_max };
-    }
-    if want_fps > normal_max && !cam.high_speed.is_empty() {
-        notes.push(format!(
-            "La cámara anuncia más de {normal_max} fps sólo en modo alta velocidad, que no es fiable fuera de la app del fabricante"
-        ));
-    }
-
-    // 3. Tamaño normal
+    // 2. Tamaño (se elige primero para saber qué fps reales admite esta resolución)
     let size = {
         // Tope 4K UHD en ambos modos: por encima (p. ej. 4080x2296) muchos
         // codificadores hardware fallan al arrancar; y la cámara virtual no
@@ -648,19 +986,53 @@ pub fn resolve(caps: Option<&DeviceCaps>, req: &ProfileRequest, target: Target) 
         pick
     };
 
-    // 4. fps normales
-    if !high_speed {
-        let list = &cam.fps;
-        fps = list.iter().copied().filter(|f| *f <= want_fps).max().unwrap_or_else(|| {
-            list.iter().copied().min().unwrap_or(want_fps.min(30))
-        });
-        if list.is_empty() {
-            fps = want_fps.min(30);
-        }
-        if fps != want_fps && fps < want_fps && throttle == 0 && !is_max {
-            notes.push(format!("La cámara admite como máximo {fps} fps a esta resolución"));
-        }
+    // 3. fps reales para ESTA resolución (normal + opcionalmente 60 fps en alta velocidad
+    //    sólo si el usuario lo pide explícitamente; 120/240 nunca se usan automáticamente).
+    let (normal_fps, hs_fps) = fps_choices_for_size(serial, cam, size);
+    let normal_max = normal_fps.iter().copied().max().unwrap_or(30);
+    if is_max {
+        // Opción A: "Máxima calidad" prioriza máxima resolución y el tope fiable
+        // de fps normales que soporte esa resolución (con protección nivel 2, ≤24).
+        want_fps = if throttle >= 2 { normal_max.min(24) } else { normal_max };
     }
+
+    let (fps, high_speed) = if !is_max && throttle == 0 && want_fps >= 60 && !normal_fps.contains(&60) && hs_fps.contains(&60) {
+        if want_fps > 60 {
+            notes.push("Para mayor estabilidad se limita la cámara a 60 fps (los modos de 120/240 fps en alta velocidad suelen fallar fuera de la app del fabricante)".into());
+        }
+        (60, true)
+    } else {
+        let picked = normal_fps
+            .iter()
+            .copied()
+            .filter(|&f| f <= want_fps)
+            .max()
+            .unwrap_or_else(|| normal_fps.first().copied().unwrap_or(want_fps.min(30)));
+        if picked < want_fps && throttle == 0 && !is_max {
+            if want_fps > 60 && !cam.high_speed.is_empty() {
+                notes.push(format!(
+                    "La cámara anuncia más de {normal_max} fps sólo en modo alta velocidad, que no es fiable fuera de la app del fabricante"
+                ));
+            } else if rejected_fps_cap(serial, cam, size).is_some() {
+                notes.push(format!(
+                    "Este teléfono rechazó más de {picked} fps a {}×{}; se usa {picked} fps para mayor estabilidad",
+                    size.0, size.1
+                ));
+            } else if want_fps >= 60
+                && let Some(h60) = best_60_height_for_cam(serial, cam)
+                && h60 < size.1
+            {
+                notes.push(format!(
+                    "A {} esta cámara admite hasta {picked} fps (60 fps disponibles en {})",
+                    label(size.1),
+                    label(h60)
+                ));
+            } else {
+                notes.push(format!("La cámara admite como máximo {picked} fps a esta resolución"));
+            }
+        }
+        (picked, false)
+    };
 
     // 5. Codec: sólo codificadores hardware (los de software calientan y van lentos)
     let want_codec = if is_max { best_hw_codec(caps, target) } else { want_codec };
@@ -743,10 +1115,20 @@ pub async fn resolve_for(serial: &str, req: &ProfileRequest, target: Target) -> 
     let caps = device_caps(serial).await.ok();
     let mut req = req.clone();
     req.wifi = is_wifi_serial(serial);
-    resolve(caps.as_ref(), &req, target)
+    resolve_for_device(Some(serial), caps.as_ref(), &req, target)
 }
 
 // ── Opciones válidas para la UI ───────────────────────────────────────────
+
+/// Opciones de fluidez disponibles para una resolución concreta de la cámara.
+#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
+pub struct CameraSizeOption {
+    pub width: u32,
+    pub height: u32,
+    pub fps: Vec<u32>,
+    #[serde(rename = "highSpeedFps", skip_serializing_if = "Vec::is_empty")]
+    pub high_speed_fps: Vec<u32>,
+}
 
 /// Lo que puede elegir el usuario en una cámara de este teléfono.
 #[derive(Debug, Clone, Serialize)]
@@ -755,6 +1137,10 @@ pub struct CameraOption {
     pub facing: String,
     /// Tamaños 16:9 utilizables (≤ 4K), de mayor a menor, uno por altura.
     pub sizes: Vec<(u32, u32)>,
+    /// Fluidez disponible por cada tamaño de `sizes`.
+    #[serde(rename = "sizeOptions")]
+    pub size_options: Vec<CameraSizeOption>,
+    /// Unión de todos los fps disponibles en alguna resolución de esta cámara.
     pub fps: Vec<u32>,
     #[serde(rename = "zoomMax")]
     pub zoom_max: Option<f32>,
@@ -763,6 +1149,10 @@ pub struct CameraOption {
 
 /// Primera cámara de cada orientación (la principal), como usa `resolve`.
 pub fn camera_options(caps: &DeviceCaps) -> Vec<CameraOption> {
+    camera_options_for(None, caps)
+}
+
+pub fn camera_options_for(serial: Option<&str>, caps: &DeviceCaps) -> Vec<CameraOption> {
     let mut out: Vec<CameraOption> = Vec::new();
     for cam in &caps.cameras {
         if out.iter().any(|o| o.facing == cam.facing) {
@@ -785,13 +1175,43 @@ pub fn camera_options(caps: &DeviceCaps) -> Vec<CameraOption> {
         }
         sizes.sort_by_key(|&(w, h)| std::cmp::Reverse(w as u64 * h as u64));
         sizes.dedup_by_key(|s| s.1);
-        let mut fps = cam.fps.clone();
-        fps.sort_unstable();
+
+        let mut size_options = Vec::with_capacity(sizes.len());
+        let mut all_fps: Vec<u32> = Vec::new();
+        for &(w, h) in &sizes {
+            let (normal, hs) = fps_choices_for_size(serial, cam, (w, h));
+            let mut fps = normal;
+            for &f in &hs {
+                if !fps.contains(&f) {
+                    fps.push(f);
+                }
+            }
+            fps.sort_unstable();
+            fps.dedup();
+            for &f in &fps {
+                if !all_fps.contains(&f) {
+                    all_fps.push(f);
+                }
+            }
+            size_options.push(CameraSizeOption {
+                width: w,
+                height: h,
+                fps,
+                high_speed_fps: hs,
+            });
+        }
+        if all_fps.is_empty() {
+            all_fps = cam.fps.iter().copied().filter(|&f| f <= 60).collect();
+        }
+        all_fps.sort_unstable();
+        all_fps.dedup();
+
         out.push(CameraOption {
             id: cam.id.clone(),
             facing: cam.facing.clone(),
             sizes,
-            fps,
+            size_options,
+            fps: all_fps,
             zoom_max: cam.zoom_max,
             torch: cam.facing == "back",
         });
@@ -1186,5 +1606,116 @@ supportedRefreshRates [120.00001, 60.0]
         r.orientation = Some("90".into());
         let p = resolve(Some(&c), &r, Target::Vcam);
         assert_eq!(p.output_size(), (1080, 1920));
+    }
+
+    const SAMPLE_DUMPSYS: &str = "\
+== Camera device 0 static info: ==
+  Device static metadata:
+    android.scaler.availableMinFrameDurations (c0007): int64[4 x 6]
+      [34 3840 2160 33333333 ]
+      [34 2560 1440 33333333 ]
+      [34 1920 1080 16666666 ]
+      [34 1280 720 16666666 ]
+      [256 3840 2160 16666666 ]
+      [35 640 480 33333333 ]
+    android.control.availableHighSpeedVideoConfigurations (10023): int32[5 x 4]
+      [1920 1080 30 60 2 ]
+      [1920 1080 60 60 2 ]
+      [1280 720 30 120 4 ]
+      [1280 720 120 120 4 ]
+    android.lens.facing (50005): byte[1]
+      [1 ]
+== Camera device 0 dynamic info: ==
+    android.scaler.availableMinFrameDurations (c0007): int64[4 x 1]
+      [34 3840 2160 1000000 ]
+Device 1 static info:
+    android.scaler.availableMinFrameDurations (c0007): int64[4 x 2]
+      [34 2560 1440 33333333 ]
+      [34 1920 1080 33333333 ]
+";
+
+    #[test]
+    fn parses_camera_dumpsys_min_durations_and_high_speed() {
+        let extras = parse_camera_dumpsys(SAMPLE_DUMPSYS);
+        let cam0 = extras.get("0").expect("camera 0");
+        // JPEG (256) ignorado; 4K PRIVATE (34) queda en 30 fps y 1080p en 60 fps.
+        assert!(cam0.size_max_fps.contains(&((3840, 2160), 30)));
+        assert!(cam0.size_max_fps.contains(&((1920, 1080), 60)));
+        assert!(cam0.size_max_fps.contains(&((640, 480), 30)));
+        // High-speed sólo incluye rangos fijos [fps, fps].
+        assert!(cam0.high_speed.contains(&((1920, 1080), vec![60])));
+        assert!(cam0.high_speed.contains(&((1280, 720), vec![120])));
+        let cam1 = extras.get("1").expect("camera 1");
+        assert!(cam1.size_max_fps.contains(&((1920, 1080), 30)));
+    }
+
+    #[test]
+    fn per_resolution_fps_caps_4k_to_30_and_enables_1080p_60() {
+        let raw = "\
+[server] INFO: List of video encoders:
+    --video-codec=h264 --video-encoder=c2.vendor.h264.encoder (hw) [vendor]
+    --video-codec=h265 --video-encoder=c2.vendor.hevc.encoder (hw) [vendor]
+[server] INFO: List of cameras:
+    --camera-id=0    (back, 4080x3060, fps={15, 24, 30, 60}, zoom-range=[1, 8])
+        - 3840x2160
+        - 2560x1440
+        - 1920x1080
+        - 1280x720
+";
+        let mut caps = parse_caps(raw);
+        merge_camera_dumpsys(&mut caps, &parse_camera_dumpsys(SAMPLE_DUMPSYS));
+
+        // Opción A: Máxima calidad elige 4K @ 30 fps (no intenta 4K @ 60).
+        let mut r_max = req("back", 1080, 60, "h264");
+        r_max.quality = Some("max".into());
+        let p_max = resolve(Some(&caps), &r_max, Target::Vcam);
+        assert_eq!((p_max.width, p_max.height, p_max.fps, p_max.high_speed), (3840, 2160, 30, false));
+
+        // Manual 4K @ 60 baja a 30 fps y avisa de que 60 fps sí está en 1080p.
+        let p_4k60 = resolve(Some(&caps), &req("back", 2160, 60, "h264"), Target::Vcam);
+        assert_eq!((p_4k60.width, p_4k60.height, p_4k60.fps), (3840, 2160, 30));
+        assert!(p_4k60.notes.iter().any(|n| n.contains("1080p")), "{:?}", p_4k60.notes);
+
+        // Manual 1080p @ 60 funciona en modo normal (high_speed=false).
+        let p_1080_60 = resolve(Some(&caps), &req("back", 1080, 60, "h264"), Target::Vcam);
+        assert_eq!((p_1080_60.width, p_1080_60.height, p_1080_60.fps, p_1080_60.high_speed), (1920, 1080, 60, false));
+        assert!(p_1080_60.notes.is_empty(), "{:?}", p_1080_60.notes);
+
+        // Opciones para la UI: 4K llega a 30 fps, 1080p llega a 60 fps.
+        let opts = camera_options(&caps);
+        let back = &opts[0];
+        let s4k = back.size_options.iter().find(|s| s.height == 2160).unwrap();
+        let s1080 = back.size_options.iter().find(|s| s.height == 1080).unwrap();
+        assert_eq!(s4k.fps, vec![15, 24, 30]);
+        assert_eq!(s1080.fps, vec![15, 24, 30, 60]);
+    }
+
+    #[test]
+    fn high_speed_60_only_when_explicitly_requested_and_fallback_works() {
+        let mut caps = parse_caps(SAMPLE);
+        merge_camera_dumpsys(&mut caps, &parse_camera_dumpsys(SAMPLE_DUMPSYS));
+
+        // En SAMPLE, cam 0 normal sólo llega a 30 fps, pero dumpsys tiene high-speed 1080p@60.
+        // Máxima calidad sigue en 4K@30 sin alta velocidad.
+        let mut r_max = req("back", 0, 30, "h264");
+        r_max.quality = Some("max".into());
+        let p_max = resolve(Some(&caps), &r_max, Target::Vcam);
+        assert_eq!((p_max.width, p_max.height, p_max.fps, p_max.high_speed), (3840, 2160, 30, false));
+
+        // Pedir explícitamente 1080p @ 60 activa high_speed=true.
+        let serial = "TEST-FALLBACK-60";
+        forget_device(serial);
+        let p_hs = resolve_for_device(Some(serial), Some(&caps), &req("back", 1080, 60, "h264"), Target::Vcam);
+        assert_eq!((p_hs.width, p_hs.height, p_hs.fps, p_hs.high_speed), (1920, 1080, 60, true));
+
+        // Si en tiempo de ejecución falla, mark_fps_unsupported baja ese tamaño a 30 fps.
+        mark_fps_unsupported(serial, &p_hs);
+        let p_after = resolve_for_device(Some(serial), Some(&caps), &req("back", 1080, 60, "h264"), Target::Vcam);
+        assert_eq!((p_after.width, p_after.height, p_after.fps, p_after.high_speed), (1920, 1080, 30, false));
+        let opts = camera_options_for(Some(serial), &caps);
+        let s1080 = opts[0].size_options.iter().find(|s| s.height == 1080).unwrap();
+        assert_eq!(s1080.fps, vec![15, 20, 24, 30]);
+        assert!(s1080.high_speed_fps.is_empty());
+        forget_device(serial);
     }
 }

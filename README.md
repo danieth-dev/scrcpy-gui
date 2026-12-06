@@ -36,15 +36,15 @@ Ambos archivos ya traen todo incluido (`scrcpy`, `adb` y librerías). No hace fa
 
 ### Opción 2: Sin cable, por Wi-Fi con código QR (Android 11+)
 1. Conecta el PC y el teléfono al mismo Wi-Fi.
-2. En la app, abre la pestaña **Wi-Fi** (verás un código QR en pantalla).
+2. Abre la app: el **código QR** aparece directamente en la pantalla principal (o pulsa **Conectar por Wi-Fi** arriba a la derecha si ya tienes otro teléfono conectado).
 3. En tu teléfono, entra a **Opciones de desarrollador › Depuración inalámbrica › Vincular dispositivo con código QR** y apunta a la pantalla.
 4. La app vincula y conecta tu teléfono sola, sin escribir direcciones IP ni códigos.
 
 > **Truco para el día a día:** marca *«Permitir siempre en esta red»* en tu Android y añade el acceso directo **Depuración inalámbrica** a la barra de notificaciones. Así tu teléfono se reconectará solo en cuanto esté en tu Wi-Fi.
 
-*(Si tienes Android anterior a 11, también puedes activar el Wi-Fi en un clic enchufando el cable un momento en la pestaña **Wi-Fi › Con cable USB**.)*
+*(Si tienes Android anterior a 11, enchufa el cable un momento y pulsa el icono de **Wi-Fi** directamente en la tarjeta de tu teléfono para pasar a modo inalámbrico en un clic.)*
 
-![Conexión inalámbrica con código QR](docs/screenshots/wifi.png)
+![Pantalla de conexión directa por Wi-Fi con código QR o USB](docs/screenshots/wifi.png)
 
 ---
 
@@ -52,7 +52,7 @@ Ambos archivos ya traen todo incluido (`scrcpy`, `adb` y librerías). No hace fa
 
 - **Ver y controlar la pantalla:** usa el ratón y el teclado del PC en tu teléfono, con su resolución real y fluidez nativa (60, 90 o 120 Hz).
 - **Usar el teléfono como webcam:** activa la **Cámara virtual** y elige **«Unity Video Capture»** en Zoom, Google Meet, Teams, Discord u OBS. No necesitas OBS ni programas intermedios, y llega hasta 4K si tu cámara lo admite. *(En la edición portable solo hay que pulsar **Instalar driver** una vez en Ajustes › Cámara virtual.)*
-- **Funciona con cualquier marca de Android:** lee las resoluciones, fps, formatos con aceleración por hardware, zoom y linterna de cada teléfono (Samsung, Xiaomi, Motorola, Pixel, OnePlus, etc.) y se adapta sola; si algún modelo rechaza opciones avanzadas, cambia automáticamente a modo compatible.
+- **Funciona con cualquier marca de Android:** lee las resoluciones, los fps reales por resolución (habilitando **60 fps** en 1080p/720p cuando el teléfono lo soporta), los formatos con aceleración por hardware, el zoom y la linterna de cada teléfono (Samsung, Xiaomi, Motorola, Pixel, OnePlus, etc.) y se adapta sola; si algún modelo rechaza 60 fps u opciones avanzadas, baja automáticamente a un modo estable.
 - **Perfiles en un clic y cambios en vivo:** elige entre *Máxima calidad* (automático), *Normal*, *Videollamadas*, *Transmisión* o *Juegos*, o ajusta zoom, rotación y linterna al instante sin cerrar la ventana.
 - **Conexión automática opcional:** desde **Ajustes › Comportamiento** puedes hacer que abra la pantalla o la webcam automáticamente nada más conectar el teléfono, que pase a Wi-Fi sola al enchufar el cable, o que arranque oculta en la bandeja al encender Windows.
 - **Cuida tu teléfono:** la protección opcional vigila temperatura y batería, reduce la calidad si se calienta y detiene la cámara ante una emergencia térmica.

@@ -4,6 +4,21 @@ Todos los cambios notables de **scrcpy GUI** se documentan aquí.
 Formato basado en [Keep a Changelog](https://keepachangelog.com/es-ES/1.1.0/).
 Versionado: [SemVer](https://semver.org/lang/es/).
 
+## [2.1.2] — 2026-12-06
+
+### Añadido
+- **Detección de 60 fps por teléfono y por resolución:** además de `scrcpy --list-camera-sizes`, consulta `dumpsys media.camera` (`availableMinFrameDurations` en formato `PRIVATE` y configuraciones `high_speed` de rango fijo `[fps, fps]`) para habilitar **60 fps** exactamente en las resoluciones donde cada cámara lo soporta (por ejemplo `4K @ 30 fps` y `1080p @ 60 fps`).
+- **Ajustes reactivos por resolución:** en **Ajustes › Cámara**, los botones de **Fluidez** se actualizan al instante al cambiar entre `4K`, `1440p`, `1080p` y `720p` (o entre cámara frontal y trasera), mostrando un aviso discreto si 60 fps está disponible al bajar de resolución. El perfil **Transmisión** aprovecha automáticamente `1080p @ 60 fps` cuando el teléfono lo admite.
+- **Fallback automático de 60 fps:** si un teléfono anuncia 60 fps pero rechaza la sesión al abrirla (o se cierra antes de entregar el primer frame), la cámara virtual y la cámara en ventana bajan automáticamente a **30 fps**, lo recuerdan para ese tamaño/teléfono y muestran un aviso claro.
+
+### Cambiado
+- **Vista unificada «Dispositivos» (adiós a la pestaña Wi-Fi aparte):** la barra lateral queda en 3 secciones (`Dispositivos`, `En uso`, `Ajustes`). Sin teléfonos conectados, el código QR en vivo y la guía rápida USB aparecen lado a lado nada más abrir la app; cuando ya hay teléfonos conectados, aparece el botón **Conectar por Wi-Fi** en la cabecera (modal nativo con QR y respaldo manual) y cada teléfono por cable incluye el botón directo **Pasar a Wi-Fi** en su tarjeta y menú `···`.
+- **Recientes y detectados sin duplicados:** la lista de conexiones recientes y mDNS oculta los teléfonos que ya están conectados y desaparece si no hay entradas pendientes.
+- **Decodificación fluida a 60 fps en cámara virtual:** usa 2 hilos de decodificación cuando la cámara supera 1080p o 30 fps.
+
+### Corregido
+- **Botón de cámara virtual en la tarjeta:** el botón rojo de parada mantiene su ancho de icono (`34 px`) en lugar de estirarse junto a «Detener».
+
 ## [2.1.1] — 2026-12-06
 
 ### Añadido

@@ -301,16 +301,29 @@ impl ScrcpyManager {
         serial: String,
         options: ScrcpyOptions,
     ) -> LaunchResult {
-        let first = self.launch_attempt(app.clone(), serial.clone(), options.clone()).await;
-        if first.ok || options.compatible_mode {
-            return first;
+        let mut res = self.launch_attempt(app.clone(), serial.clone(), options.clone()).await;
+        if res.ok {
+            return res;
         }
-        if first.error.as_deref().is_some_and(should_retry_compatible) {
+        // Si falló una sesión de cámara a >30 fps (normal o alta velocidad), bajar a
+        // 30 fps automáticamente y recordarlo para este tamaño/teléfono.
+        if options.camera_only.unwrap_or(false)
+            && let Some(ref p) = res.profile
+            && p.fps > 30
+            && res.error.as_deref().is_some_and(profile::should_retry_lower_fps)
+        {
+            profile::mark_fps_unsupported(&serial, p);
+            res = self.launch_attempt(app.clone(), serial.clone(), options.clone()).await;
+            if res.ok {
+                return res;
+            }
+        }
+        if !options.compatible_mode && res.error.as_deref().is_some_and(should_retry_compatible) {
             let mut fallback = options;
             fallback.compatible_mode = true;
             return self.launch_attempt(app, serial, fallback).await;
         }
-        first
+        res
     }
 
     async fn launch_attempt(
@@ -481,12 +494,14 @@ impl ScrcpyManager {
 
         let started_at = Instant::now();
         let log_buffer = Arc::new(Mutex::new(String::new()));
+        let got_texture = Arc::new(AtomicBool::new(false));
 
         // Stream de stdout
         if let Some(out) = stdout {
             let serial_c = serial.clone();
             let app_c = app.clone();
             let buf_c = log_buffer.clone();
+            let got_tex_c = got_texture.clone();
             tokio::spawn(async move {
                 let mut reader = BufReader::new(out).lines();
                 let re_tex = re_texture();
@@ -498,6 +513,7 @@ impl ScrcpyManager {
                         cap_log(&mut b);
                     }
                     if let Some(caps) = re_tex.captures(&line) {
+                        got_tex_c.store(true, Ordering::Relaxed);
                         let w: u32 = caps[1].parse().unwrap_or(0);
                         let h: u32 = caps[2].parse().unwrap_or(0);
                         let _ = app_c.emit("scrcpy:texture", TextureEvent {
@@ -525,9 +541,14 @@ impl ScrcpyManager {
             });
         }
 
-        // Comprobar arranque inmediato (900 ms) antes de registrar la sesión,
-        // evitando eventos `scrcpy:stopped` falsos si hace falta reintento compatible.
-        for _ in 0..6 {
+        // Comprobar arranque inmediato antes de registrar la sesión, evitando eventos
+        // `scrcpy:stopped` falsos si hace falta reintento a 30 fps o modo compatible.
+        // En cámara >30 fps se espera un poco más (hasta 1,8 s) o hasta recibir Texture.
+        let checks = if applied_profile.as_ref().is_some_and(|p| p.fps > 30) { 12 } else { 6 };
+        for _ in 0..checks {
+            if got_texture.load(Ordering::Relaxed) {
+                break;
+            }
             tokio::time::sleep(Duration::from_millis(150)).await;
             if let Ok(Some(status)) = child.try_wait() {
                 // Dar un breve respiro para terminar de drenar stderr.
@@ -535,8 +556,8 @@ impl ScrcpyManager {
                 let code = status.code().unwrap_or(-1);
                 let log = log_buffer.lock().await.clone();
                 return LaunchResult {
-                    profile: None,
-                    screen_profile: None,
+                    profile: applied_profile,
+                    screen_profile: applied_screen,
                     ok: false,
                     pid: None,
                     error: Some(if log.trim().is_empty() {

@@ -242,13 +242,13 @@ pub async fn device_profile(
     max_sreq.quality = Some("max".into());
     Ok(serde_json::json!({
         "ok": true,
-        "profile": profile::resolve(caps_ok, &req, target),
+        "profile": profile::resolve_for_device(Some(&serial), caps_ok, &req, target),
         "screenProfile": profile::resolve_screen(caps_ok, &sreq),
-        "maxProfile": profile::resolve(caps_ok, &max_req, target),
+        "maxProfile": profile::resolve_for_device(Some(&serial), caps_ok, &max_req, target),
         "maxScreenProfile": profile::resolve_screen(caps_ok, &max_sreq),
         "hwCodecs": caps_ok.map(|c| c.hw_codecs()).unwrap_or_default(),
         "cameras": caps_ok.map(|c| c.cameras.clone()).unwrap_or_default(),
-        "cameraOptions": caps_ok.map(profile::camera_options).unwrap_or_default(),
+        "cameraOptions": caps_ok.map(|c| profile::camera_options_for(Some(&serial), c)).unwrap_or_default(),
         "screenOptions": caps_ok.and_then(|c| c.display.as_ref()).map(profile::screen_options),
         "display": caps_ok.and_then(|c| c.display.clone()),
         "capsError": caps.as_ref().err(),

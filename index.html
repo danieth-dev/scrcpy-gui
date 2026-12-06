@@ -54,24 +54,26 @@
     <!-- Rail (Sidebar) -->
     <nav class="rail" aria-label="Secciones">
       <button class="nav" data-view="devices" aria-current="page"><svg class="ico"><use href="#i-phone"/></svg>Dispositivos</button>
-      <button class="nav" data-view="wifi"><svg class="ico"><use href="#i-wifi"/></svg>Wi-Fi</button>
       <button class="nav" data-view="active"><svg class="ico"><use href="#i-activity"/></svg>En uso<span class="count" id="sessionsBadge" style="display:none">0</span></button>
       <button class="nav" data-view="settings"><svg class="ico"><use href="#i-sliders"/></svg>Ajustes</button>
       <div class="rail-foot">
         <button class="btn" id="btnRescan"><svg class="ico"><use href="#i-refresh"/></svg>Buscar teléfonos</button>
-        <span class="ver mono" id="appVersion">v2.1.1</span>
+        <span class="ver mono" id="appVersion">v2.1.2</span>
       </div>
     </nav>
 
     <!-- Main Stage -->
     <main class="stage">
-      <!-- VISTA: DISPOSITIVOS -->
-      <section class="view" data-view="devices" id="viewDevices">
+      <!-- VISTA UNIFICADA: DISPOSITIVOS + WI-FI -->
+      <section class="view is-empty" data-view="devices" id="viewDevices">
         <div class="head">
           <div>
             <h1>Dispositivos</h1>
-            <p class="sub">Toca “Ver pantalla” para controlar el teléfono desde el PC.</p>
+            <p class="sub" id="devicesSub">Conecta tu Android por Wi-Fi con código QR o por cable USB.</p>
           </div>
+          <button type="button" class="btn list" id="btnAddWifi">
+            <svg class="ico"><use href="#i-qr"/></svg>Conectar por Wi-Fi
+          </button>
         </div>
 
         <div class="alert" id="devicesAlert" role="alert" style="display:none">
@@ -86,129 +88,108 @@
           </div>
         </div>
 
-        <!-- Lista de tarjetas de dispositivos -->
+        <!-- Lista de tarjetas de dispositivos conectados -->
         <div class="grid" id="devicesList"></div>
 
-        <!-- Estado vacío (sin teléfonos) -->
-        <div class="empty" id="devicesEmpty">
-          <h2>Conecta un teléfono Android</h2>
-          <p>Con el cable USB puesto, activa la depuración en el teléfono.</p>
-          <ol class="steps">
-            <li>
-              <svg class="ico"><use href="#i-gear"/></svg>
-              <b>Modo desarrollador</b>
-              En Ajustes › Acerca del teléfono, toca 7 veces “Número de compilación”.
-            </li>
-            <li>
-              <svg class="ico"><use href="#i-bolt"/></svg>
-              <b>Depuración USB</b>
-              En Opciones de desarrollador, activa “Depuración USB”.
-            </li>
-            <li>
-              <svg class="ico"><use href="#i-usb"/></svg>
-              <b>Conecta y acepta</b>
-              Enchufa el cable y toca “Permitir” en el aviso del teléfono.
-            </li>
-          </ol>
-          <div style="display:flex;gap:var(--s2);justify-content:center;flex-wrap:wrap">
-            <button type="button" class="btn btn-primary" id="btnRefreshEmpty">
-              <svg class="ico"><use href="#i-refresh"/></svg>Buscar de nuevo
-            </button>
-            <button type="button" class="btn" id="btnOpenWifiQr">
-              <svg class="ico"><use href="#i-qr"/></svg>Conectar por Wi-Fi (QR)
-            </button>
-          </div>
-          <p style="margin-top:var(--s3);font-size:12px;color:var(--text-3)">Si ya vinculaste tu teléfono antes, se reconectará solo en cuanto esté en tu Wi-Fi.</p>
-        </div>
-      </section>
-
-      <!-- VISTA: WI-FI -->
-      <section class="view" data-view="wifi" id="viewWifi" hidden>
-        <div class="head">
-          <div>
-            <h1>Conectar por Wi-Fi</h1>
-            <p class="sub">Escanea el código QR una sola vez (Android 11+). Después se reconectará solo en tu red.</p>
-          </div>
-        </div>
-        <div class="stack">
-          <!-- Opción rápida 1 paso: QR (Android 11+) -->
-          <div class="card hero qr-card">
-            <div class="qr-frame" id="wifiQrBox">
-              <img id="wifiQrImg" width="168" height="168" alt="Código QR de vinculación Wi-Fi" hidden>
-              <span class="qr-placeholder" id="wifiQrLoading">Generando QR…</span>
-            </div>
-            <div class="grow">
-              <h3>Conectar en 1 paso con código QR <span class="badge">Recomendado</span></h3>
-              <p class="desc">En tu teléfono (Android 11+) abre <b>Ajustes › Opciones de desarrollador › Depuración inalámbrica › Vincular dispositivo con código QR</b> y apunta aquí.</p>
-              <div class="qr-status-row">
-                <div class="pill" id="wifiQrStatusPill" role="status" data-state="ok">
-                  <span class="led"></span><span id="wifiQrStatusText">Esperando escaneo…</span>
+        <!-- Estado vacío unificado: Wi-Fi QR en vivo + guía rápida USB -->
+        <div class="connect-hub" id="devicesEmpty">
+          <div class="connect-grid">
+            <div id="wifiQrSlot">
+              <div class="card hero qr-card" id="wifiQrCard">
+                <div class="qr-frame" id="wifiQrBox">
+                  <img id="wifiQrImg" width="168" height="168" alt="Código QR de vinculación Wi-Fi" hidden>
+                  <span class="qr-placeholder" id="wifiQrLoading">Generando QR…</span>
                 </div>
-                <button type="button" class="btn btn-ghost" id="btnRefreshQr">
-                  <svg class="ico"><use href="#i-refresh"/></svg>Nuevo QR
+                <div class="grow">
+                  <h3>Conectar por Wi-Fi <span class="badge">1 paso · QR</span></h3>
+                  <p class="desc">En Android 11+, abre <b>Opciones de desarrollador › Depuración inalámbrica › Vincular dispositivo con código QR</b> y apunta aquí.</p>
+                  <div class="qr-status-row">
+                    <div class="pill" id="wifiQrStatusPill" role="status" data-state="ok">
+                      <span class="led"></span><span id="wifiQrStatusText">Esperando escaneo…</span>
+                    </div>
+                    <button type="button" class="btn btn-ghost" id="btnRefreshQr">
+                      <svg class="ico"><use href="#i-refresh"/></svg>Nuevo QR
+                    </button>
+                  </div>
+                  <p class="hint" style="margin-top:var(--s3)">Marca «Permitir siempre en esta red» para que se reconecte solo en tu Wi-Fi.</p>
+                </div>
+              </div>
+            </div>
+
+            <div class="card connect-usb">
+              <div class="connect-usb-head">
+                <div class="tile"><svg class="ico"><use href="#i-usb"/></svg></div>
+                <div>
+                  <h3>Conectar por cable USB</h3>
+                  <p class="hint">Android 5+ · solo la primera vez</p>
+                </div>
+              </div>
+              <ol class="usb-steps">
+                <li>
+                  <span class="num">1</span>
+                  <div><b>Modo desarrollador</b>En Ajustes › Acerca del teléfono, toca 7 veces «Número de compilación».</div>
+                </li>
+                <li>
+                  <span class="num">2</span>
+                  <div><b>Depuración USB</b>Actívala en Opciones de desarrollador.</div>
+                </li>
+                <li>
+                  <span class="num">3</span>
+                  <div><b>Enchufa y acepta</b>Conecta el cable y toca «Permitir» en el teléfono.</div>
+                </li>
+              </ol>
+              <div class="connect-usb-foot">
+                <button type="button" class="btn btn-primary" id="btnRefreshEmpty">
+                  <svg class="ico"><use href="#i-refresh"/></svg>Buscar teléfonos
                 </button>
               </div>
-              <p class="hint" style="margin-top:var(--s3)">Consejo: añade «Depuración inalámbrica» a los ajustes rápidos de Android y marca «Permitir siempre en esta red» para no repetir pasos.</p>
             </div>
           </div>
 
-          <!-- Opción rápida con cable -->
-          <div class="card">
-            <div class="tile"><svg class="ico"><use href="#i-usb"/></svg></div>
-            <div class="grow">
-              <h3>Con cable USB <span class="hint">· un clic (Android 5+)</span></h3>
-              <p class="desc">Conecta el teléfono por cable, elígelo y pulsa <b>Activar Wi-Fi</b>. Después ya puedes quitar el cable.</p>
-              <div class="inline">
-                <select class="field" id="usbDeviceSelect" aria-label="Teléfono conectado por cable">
-                  <option value="">Elige un teléfono conectado por cable</option>
-                </select>
-                <button type="button" class="btn btn-primary" id="btnEnableTcpip">Activar Wi-Fi</button>
+          <!-- Respaldo manual plegado (se mueve al modal al conectar un segundo teléfono) -->
+          <div id="manualWifiSlot">
+            <details class="manual-wifi" id="manualWifiDetails">
+              <summary>¿Sin QR o red bloqueada? Conectar manualmente con IP y código</summary>
+              <div class="manual-wifi-body">
+                <div class="manual-step">
+                  <span class="num">1</span>
+                  <div class="grow">
+                    <h4>Vincular <span class="hint">solo la primera vez</span></h4>
+                    <p class="desc">En <b>Depuración inalámbrica › Vincular con código</b> copia la dirección y el código de 6 dígitos.</p>
+                    <div class="inline">
+                      <input class="field mono" id="pairEndpoint" placeholder="Dirección, ej. 192.168.1.6:37123" aria-label="Dirección de vinculación">
+                      <input class="field mono code" id="pairCode" placeholder="000000" inputmode="numeric" maxlength="6" aria-label="Código de 6 dígitos">
+                      <button type="button" class="btn" id="btnPairWifi">Vincular</button>
+                    </div>
+                  </div>
+                </div>
+                <div class="manual-step">
+                  <span class="num">2</span>
+                  <div class="grow">
+                    <h4>Conectar</h4>
+                    <p class="desc">Escribe la dirección de la pantalla principal de <b>Depuración inalámbrica</b> (no la de vincular).</p>
+                    <div class="inline">
+                      <input class="field mono" id="wifiEndpoint" placeholder="Dirección, ej. 192.168.1.6:41759" aria-label="Dirección de conexión">
+                      <button type="button" class="btn btn-primary" id="btnConnectWifi">Conectar</button>
+                    </div>
+                  </div>
+                </div>
               </div>
-            </div>
+            </details>
+          </div>
+        </div>
+
+        <!-- Dispositivos detectados en la red y recientes sin conexión -->
+        <div class="connect-extras">
+          <div id="discoveredWifiBlock" hidden>
+            <h2 class="h2">Detectados en tu Wi-Fi <span class="hint">· puerto actual en vivo</span></h2>
+            <div class="recent" id="discoveredWifiList"></div>
           </div>
 
-          <!-- Respaldo manual plegado (reduce ruido visual) -->
-          <details class="manual-wifi" id="manualWifiDetails">
-            <summary>¿Sin QR o red bloqueada? Conectar manualmente con IP y código</summary>
-            <div class="stack" style="margin-top:var(--s4)">
-              <!-- Paso 1: Vincular -->
-              <div class="card">
-                <span class="num">1</span>
-                <div class="grow">
-                  <h3>Vincular <span class="hint">solo la primera vez</span></h3>
-                  <p class="desc">En <b>Depuración inalámbrica › Vincular con código</b> copia la dirección y el código de 6 dígitos.</p>
-                  <div class="inline">
-                    <input class="field mono" id="pairEndpoint" placeholder="Dirección, ej. 192.168.1.6:37123" aria-label="Dirección de vinculación">
-                    <input class="field mono code" id="pairCode" placeholder="000000" inputmode="numeric" maxlength="6" aria-label="Código de 6 dígitos">
-                    <button type="button" class="btn" id="btnPairWifi">Vincular</button>
-                  </div>
-                </div>
-              </div>
-
-              <!-- Paso 2: Conectar -->
-              <div class="card">
-                <span class="num">2</span>
-                <div class="grow">
-                  <h3>Conectar</h3>
-                  <p class="desc">Escribe la dirección que muestra <b>Depuración inalámbrica</b> en la pantalla principal (no la de vincular).</p>
-                  <div class="inline">
-                    <input class="field mono" id="wifiEndpoint" placeholder="Dirección, ej. 192.168.1.6:41759" aria-label="Dirección de conexión">
-                    <button type="button" class="btn btn-primary" id="btnConnectWifi">Conectar</button>
-                  </div>
-                </div>
-              </div>
-            </div>
-          </details>
-        </div>
-
-        <div id="discoveredWifiBlock" hidden>
-          <h2 class="h2">Detectados en tu Wi-Fi <span class="hint">· puerto actual en vivo</span></h2>
-          <div class="recent" id="discoveredWifiList"></div>
-        </div>
-
-        <h2 class="h2">Usados recientemente</h2>
-        <div class="recent" id="recentsList">
-          <p class="desc hint" id="recentsEmpty" style="padding:var(--s2) 0">No hay conexiones recientes guardadas.</p>
+          <div id="recentsBlock" hidden>
+            <h2 class="h2">Usados recientemente</h2>
+            <div class="recent" id="recentsList"></div>
+          </div>
         </div>
       </section>
 
@@ -270,12 +251,12 @@
             </label>
           </div>
           <div class="preset">
-            <input type="radio" name="preset" id="p3" value="stream" data-cam-res="1080" data-cam-fps="30" data-scr-res="1080" data-scr-fps="60" data-br="20">
+            <input type="radio" name="preset" id="p3" value="stream" data-cam-res="1080" data-cam-fps="60" data-scr-res="1080" data-scr-fps="60" data-br="20">
             <label for="p3">
               <svg class="ico"><use href="#i-monitor"/></svg>
               <b>Transmisión</b>
               <small>OBS, Twitch, YouTube</small>
-              <span class="spec mono">1080p · 20 Mbps</span>
+              <span class="spec mono" id="specStream">1080p · hasta 60 fps</span>
             </label>
           </div>
           <div class="preset">
@@ -307,7 +288,9 @@
               <select class="field quality-ctl" id="camRes" aria-label="Resolución de la cámara"></select>
             </div>
             <div class="row">
-              <span class="lbl">Fluidez</span>
+              <span class="lbl">Fluidez
+                <small class="row-hint" id="camFpsHint" hidden></small>
+              </span>
               <div class="seg quality-ctl" role="radiogroup" aria-label="Fluidez de la cámara" id="camFps"></div>
             </div>
             <div class="row">
@@ -451,7 +434,7 @@
         <div class="panel about">
 
           <h3 style="flex-basis:100%">Acerca de</h3>
-          <p>scrcpy GUI versión <span id="aboutVersion">2.1.1</span> (Rust + Tauri v2). Pulsa «Buscar actualizaciones» para ver si hay una versión nueva.</p>
+          <p>scrcpy GUI versión <span id="aboutVersion">2.1.2</span> (Rust + Tauri v2). Pulsa «Buscar actualizaciones» para ver si hay una versión nueva.</p>
           <button class="btn" id="btnCheckUpdates">Buscar actualizaciones</button>
           <button class="btn btn-ghost" id="btnOpenGithub">Ver versiones en GitHub</button>
           <span class="legal">Interfaz independiente, no oficial, basada en scrcpy de Genymobile (Apache-2.0). Incluye Unity Capture (MIT); las licencias están en THIRD_PARTY_LICENSES.md, en la carpeta de instalación.</span>
@@ -480,10 +463,22 @@
       <button type="button" class="btn" id="modalVirtualCamera">
         <svg class="ico"><use href="#i-vcam"/></svg><span id="modalVirtualCameraLabel">Cámara virtual</span>
       </button>
+      <button type="button" class="btn" id="modalEnableWifi" hidden>
+        <svg class="ico"><use href="#i-wifi"/></svg><span>Pasar a Wi-Fi (sin cable)</span>
+      </button>
       <button type="button" class="btn btn-danger" id="modalDisconnect">
         <svg class="ico"><use href="#i-unplug"/></svg><span>Desconectar</span>
       </button>
     </div>
+  </dialog>
+
+  <!-- Modal: Conectar otro teléfono por Wi-Fi (QR + manual) -->
+  <dialog class="modal modal-wide" id="wifiModal" closedby="any" aria-labelledby="wifiModalTitle">
+    <div class="modal-head">
+      <h2 id="wifiModalTitle">Añadir otro teléfono</h2>
+      <button type="button" class="btn btn-icon btn-ghost" id="wifiModalClose" aria-label="Cerrar"><svg class="ico"><use href="#i-x"/></svg></button>
+    </div>
+    <div class="stack" id="wifiModalBody"></div>
   </dialog>
 
   <!-- Diálogo de Confirmación -->
