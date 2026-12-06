@@ -44,6 +44,8 @@ Ambos archivos ya traen todo incluido (`scrcpy`, `adb` y librerías). No hace fa
 
 *(Si tienes Android anterior a 11, también puedes activar el Wi-Fi en un clic enchufando el cable un momento en la pestaña **Wi-Fi › Con cable USB**.)*
 
+![Conexión inalámbrica con código QR](docs/screenshots/wifi.png)
+
 ---
 
 ## Qué puedes hacer
