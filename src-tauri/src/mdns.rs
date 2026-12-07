@@ -1,18 +1,27 @@
 //! Descubrimiento Wi-Fi automático (mDNS) y emparejamiento por código QR (Android 11+).
 //!
-//! Usa el descubrimiento mDNS integrado en `adb.exe` (`adb mdns services`),
-//! sin instalar Bonjour ni depender de servicios externos:
-//! - QR: genera `WIFI:T:ADB;S:<servicio>;P:<clave>;;`, vigila `_adb-tls-pairing._tcp`,
-//!   ejecuta `adb pair` automáticamente y conecta el servicio `_adb-tls-connect._tcp`.
-//! - Autoconexión diaria: detecta teléfonos ya vinculados que anuncian
-//!   `_adb-tls-connect._tcp` (incluso si Android cambió de puerto) y ejecuta `adb connect`.
+//! Combina múltiples fuentes de descubrimiento para funcionar sin configuración
+//! tanto en Windows como en cualquier distribución de Linux:
+//! 1. **mDNS nativo en Rust (`mdns-sd`)**: escucha y consulta directamente
+//!    `_adb-tls-pairing._tcp.local.` y `_adb-tls-connect._tcp.local.` sin
+//!    depender de `libdns_sd.so` ni del mDNS interno de `adb` (que suele venir
+//!    desactivado o roto en paquetes de Linux).
+//! 2. **`adb mdns services`**: respaldo nativo de Android Platform-Tools.
+//! 3. **`avahi-browse` (Linux)**: respaldo vía D-Bus al demonio Avahi del sistema
+//!    cuando un cortafuegos restringe el puerto UDP 5353.
+//!
+//! Flujo QR: genera `WIFI:T:ADB;S:<servicio>;P:<clave>;;`, vigila
+//! `_adb-tls-pairing._tcp`, ejecuta `adb pair` automáticamente y conecta el
+//! servicio `_adb-tls-connect._tcp` (siempre priorizando IPv4).
 
 use std::collections::{HashMap, HashSet};
+use std::net::{IpAddr, Ipv4Addr};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use base64::Engine as _;
+use mdns_sd::{ResolvedService, ServiceDaemon, ServiceEvent};
 use qrcode::render::svg;
 use qrcode::QrCode;
 use serde::Serialize;
@@ -20,11 +29,16 @@ use tauri::{AppHandle, Emitter};
 use tokio::sync::Mutex as AsyncMutex;
 
 use crate::adb::{adb_quiet, run_adb};
+use crate::tools::find_adb;
 
 const QR_TIMEOUT: Duration = Duration::from_secs(180);
-const QR_POLL_INTERVAL: Duration = Duration::from_secs(1);
+const QR_HINT_AFTER: Duration = Duration::from_secs(20);
+const QR_POLL_INTERVAL: Duration = Duration::from_millis(200);
 const AUTO_CONNECT_SCAN_GAP: Duration = Duration::from_secs(8);
 const AUTO_CONNECT_RETRY_COOLDOWN: Duration = Duration::from_secs(60);
+
+const PAIRING_TYPE_LOCAL: &str = "_adb-tls-pairing._tcp.local.";
+const CONNECT_TYPE_LOCAL: &str = "_adb-tls-connect._tcp.local.";
 
 #[derive(Debug, Clone, Serialize, PartialEq, Eq)]
 pub struct MdnsService {
@@ -44,6 +58,10 @@ impl MdnsService {
     pub fn is_connect(&self) -> bool {
         self.service_type.starts_with("_adb-tls-connect._tcp")
     }
+
+    fn is_ipv4(&self) -> bool {
+        self.host.parse::<Ipv4Addr>().is_ok()
+    }
 }
 
 /// Divide un endpoint `192.168.1.5:37123` o `[fe80::1]:37123` en `(host, port)`.
@@ -61,6 +79,14 @@ fn split_endpoint(ep: &str) -> Option<(String, String)> {
             return None;
         }
         Some((host.to_string(), port.to_string()))
+    }
+}
+
+fn format_endpoint(ip: &str, port: &str) -> String {
+    if ip.contains(':') && !ip.starts_with('[') {
+        format!("[{ip}]:{port}")
+    } else {
+        format!("{ip}:{port}")
     }
 }
 
@@ -95,16 +121,238 @@ pub fn parse_mdns_services(out: &str) -> Vec<MdnsService> {
     services
 }
 
+/// Interpreta la salida parseable de `avahi-browse -p -r -t <tipo>`:
+/// `=;wlan0;IPv4;studio-Ab12Cd34Ef;_adb-tls-pairing._tcp;local;Android.local;192.168.1.42;37123;""`
+pub fn parse_avahi_browse(out: &str) -> Vec<MdnsService> {
+    let mut services = Vec::new();
+    for raw in out.lines() {
+        let line = raw.trim();
+        if !line.starts_with("=;") {
+            continue;
+        }
+        let fields: Vec<&str> = line.split(';').collect();
+        if fields.len() < 9 {
+            continue;
+        }
+        let name = unescape_avahi(fields[3].trim());
+        let service_type = fields[4].trim().trim_end_matches('.').to_string();
+        let host = fields[7].trim().to_string();
+        let port = fields[8].trim().to_string();
+        if name.is_empty() || service_type.is_empty() || host.is_empty() || port.is_empty() {
+            continue;
+        }
+        let endpoint = format_endpoint(&host, &port);
+        services.push(MdnsService {
+            name,
+            service_type,
+            endpoint,
+            host,
+            port,
+        });
+    }
+    services
+}
+
+/// Decodifica secuencias decimales `\032` usadas por `avahi-browse -p`.
+fn unescape_avahi(s: &str) -> String {
+    let bytes = s.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'\\' && i + 3 < bytes.len() {
+            let digits = &s[i + 1..i + 4];
+            if digits.bytes().all(|b| b.is_ascii_digit())
+                && let Ok(val) = digits.parse::<u8>()
+            {
+                out.push(val);
+                i += 4;
+                continue;
+            }
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    String::from_utf8(out).unwrap_or_else(|_| s.to_string())
+}
+
+/// Combina servicios de varias fuentes deduplicando por `(name, service_type)`
+/// y priorizando siempre direcciones IPv4 sobre IPv6 link-local.
+fn merge_services(sources: impl IntoIterator<Item = Vec<MdnsService>>) -> Vec<MdnsService> {
+    let mut by_key: HashMap<(String, String), MdnsService> = HashMap::new();
+    for list in sources {
+        for svc in list {
+            let key = (svc.name.clone(), svc.service_type.clone());
+            match by_key.get(&key) {
+                Some(existing) if existing.is_ipv4() && !svc.is_ipv4() => {}
+                Some(existing) if existing.is_ipv4() == svc.is_ipv4() => {}
+                _ => {
+                    by_key.insert(key, svc);
+                }
+            }
+        }
+    }
+    by_key.into_values().collect()
+}
+
+// ── Descubrimiento mDNS nativo en Rust (`mdns-sd`) ───────────────────────
+
+fn pick_best_ip(resolved: &ResolvedService) -> Option<IpAddr> {
+    let v4 = resolved.get_addresses_v4();
+    // 1. IPv4 en red LAN (no loopback ni link-local 169.254.x.x).
+    if let Some(ip) = v4.iter().find(|ip| !ip.is_loopback() && !ip.is_link_local()) {
+        return Some(IpAddr::V4(*ip));
+    }
+    // 2. Cualquier IPv4 no loopback.
+    if let Some(ip) = v4.iter().find(|ip| !ip.is_loopback()) {
+        return Some(IpAddr::V4(*ip));
+    }
+    // 3. Respaldo IPv6 no loopback.
+    resolved
+        .get_addresses()
+        .iter()
+        .map(|s| s.to_ip_addr())
+        .find(|ip| !ip.is_loopback())
+}
+
+fn resolved_to_mdns_service(resolved: &ResolvedService) -> Option<MdnsService> {
+    if resolved.port == 0 {
+        return None;
+    }
+    let ip = pick_best_ip(resolved)?;
+    let ty_domain = resolved.ty_domain.trim();
+    let suffix = format!(".{ty_domain}");
+    let raw_name = resolved
+        .fullname
+        .strip_suffix(&suffix)
+        .unwrap_or_else(|| resolved.fullname.split('.').next().unwrap_or(&resolved.fullname));
+    let name = raw_name.replace(r"\.", ".").replace(r"\\", "\\");
+    if name.is_empty() {
+        return None;
+    }
+    let service_type = ty_domain
+        .trim_end_matches(".local.")
+        .trim_end_matches(".local")
+        .trim_end_matches('.')
+        .to_string();
+    let host = ip.to_string();
+    let port = resolved.port.to_string();
+    let endpoint = format_endpoint(&host, &port);
+    Some(MdnsService {
+        name,
+        service_type,
+        endpoint,
+        host,
+        port,
+    })
+}
+
+struct NativeMdns {
+    daemon: ServiceDaemon,
+    services: Arc<Mutex<HashMap<String, MdnsService>>>,
+}
+
+impl NativeMdns {
+    fn start() -> Option<Self> {
+        let daemon = ServiceDaemon::new().ok()?;
+        let services: Arc<Mutex<HashMap<String, MdnsService>>> = Arc::new(Mutex::new(HashMap::new()));
+
+        if let Ok(rx) = daemon.browse(CONNECT_TYPE_LOCAL) {
+            let map = services.clone();
+            std::thread::spawn(move || {
+                while let Ok(ev) = rx.recv() {
+                    match ev {
+                        ServiceEvent::ServiceResolved(info) => {
+                            let key = info.fullname.clone();
+                            if let Some(svc) = resolved_to_mdns_service(&info) {
+                                map.lock().unwrap().insert(key, svc);
+                            }
+                        }
+                        ServiceEvent::ServiceRemoved(_, fullname) => {
+                            map.lock().unwrap().remove(&fullname);
+                        }
+                        _ => {}
+                    }
+                }
+            });
+        }
+
+        Some(Self { daemon, services })
+    }
+
+    fn snapshot(&self) -> Vec<MdnsService> {
+        self.services.lock().unwrap().values().cloned().collect()
+    }
+
+    /// Inicia una búsqueda activa dedicada para `_adb-tls-pairing._tcp.local.`
+    /// durante una sesión QR; al soltar el guard se detiene limpiamente.
+    fn browse_pairing(&self) -> Option<(mdns_sd::Receiver<ServiceEvent>, BrowseGuard<'_>)> {
+        let rx = self.daemon.browse(PAIRING_TYPE_LOCAL).ok()?;
+        Some((rx, BrowseGuard { daemon: &self.daemon, ty: PAIRING_TYPE_LOCAL }))
+    }
+}
+
+struct BrowseGuard<'a> {
+    daemon: &'a ServiceDaemon,
+    ty: &'static str,
+}
+
+impl Drop for BrowseGuard<'_> {
+    fn drop(&mut self) {
+        let _ = self.daemon.stop_browse(self.ty);
+    }
+}
+
+fn native_mdns() -> Option<&'static NativeMdns> {
+    static NATIVE: OnceLock<Option<NativeMdns>> = OnceLock::new();
+    NATIVE.get_or_init(NativeMdns::start).as_ref()
+}
+
+/// En Linux consulta `avahi-browse` como respaldo si está instalado en el sistema.
+#[cfg(not(target_os = "windows"))]
+async fn list_avahi_services(service_type: &str) -> Vec<MdnsService> {
+    let fut = tokio::process::Command::new("avahi-browse")
+        .args(["-p", "-r", "-t", service_type])
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::null())
+        .kill_on_drop(true)
+        .output();
+    let Ok(Ok(out)) = tokio::time::timeout(Duration::from_millis(1800), fut).await else {
+        return Vec::new();
+    };
+    if !out.status.success() {
+        return Vec::new();
+    }
+    parse_avahi_browse(&String::from_utf8_lossy(&out.stdout))
+}
+
+#[cfg(target_os = "windows")]
+async fn list_avahi_services(_service_type: &str) -> Vec<MdnsService> {
+    Vec::new()
+}
+
 pub async fn check_mdns() -> bool {
+    if native_mdns().is_some() {
+        return true;
+    }
     match run_adb(["mdns", "check"], 3000).await {
-        Ok(out) => !out.to_lowercase().contains("error"),
+        Ok(out) => {
+            let low = out.to_lowercase();
+            !low.contains("error") && !low.contains("unavailable") && !low.contains("unknown")
+        }
         Err(_) => false,
     }
 }
 
 pub async fn list_services() -> Vec<MdnsService> {
-    let out = adb_quiet(["mdns", "services"], 2500).await;
-    parse_mdns_services(&out)
+    let native = native_mdns().map(NativeMdns::snapshot).unwrap_or_default();
+    let (adb_out, avahi_pair, avahi_conn) = tokio::join!(
+        adb_quiet(["mdns", "services"], 2000),
+        list_avahi_services("_adb-tls-pairing._tcp"),
+        list_avahi_services("_adb-tls-connect._tcp"),
+    );
+    let adb_svcs = parse_mdns_services(&adb_out);
+    merge_services([native, adb_svcs, avahi_pair, avahi_conn])
 }
 
 // ── Generación segura de credenciales y QR ───────────────────────────────
@@ -136,6 +384,12 @@ fn fill_random(buf: &mut [u8]) {
 
 #[cfg(not(target_os = "windows"))]
 fn fill_random(buf: &mut [u8]) {
+    use std::io::Read;
+    if let Ok(mut f) = std::fs::File::open("/dev/urandom")
+        && f.read_exact(buf).is_ok()
+    {
+        return;
+    }
     fallback_random(buf);
 }
 
@@ -350,6 +604,21 @@ impl QrPairingManager {
     pub async fn start(&self, app: AppHandle) -> QrStartResult {
         self.cancel().await;
 
+        // Sin `adb` instalado el QR nunca podría vincular el teléfono: avisar en el acto.
+        if find_adb().is_none() {
+            #[cfg(target_os = "windows")]
+            let msg = "No se encontró adb.exe en la carpeta de la app.".to_string();
+            #[cfg(not(target_os = "windows"))]
+            let msg = "Instala adb y scrcpy en Linux para conectar por QR (ej. sudo apt install adb scrcpy).".to_string();
+            return QrStartResult {
+                ok: false,
+                qr_data_url: None,
+                service_name: None,
+                mdns_available: false,
+                error: Some(msg),
+            };
+        }
+
         let mdns_available = check_mdns().await;
         let payload = match generate_qr_payload() {
             Ok(p) => p,
@@ -392,6 +661,12 @@ impl QrPairingManager {
     }
 }
 
+fn matches_service_name(found: &str, expected: &str) -> bool {
+    let f = found.trim().trim_end_matches('.');
+    let e = expected.trim();
+    f == e || f.starts_with(&format!("{e}."))
+}
+
 async fn run_qr_watcher(
     app: AppHandle,
     service_name: String,
@@ -410,6 +685,12 @@ async fn run_qr_watcher(
         );
     };
 
+    // Lanzar una consulta mDNS fresca de emparejamiento al abrir el QR para
+    // detectar el anuncio de Android en <200 ms.
+    let pairing_browse = native_mdns().and_then(NativeMdns::browse_pairing);
+    let mut hint_sent = false;
+    let mut last_fallback_poll = Instant::now() - Duration::from_secs(2);
+
     // 1. Esperar a que el teléfono escanee el QR y anuncie `_adb-tls-pairing._tcp`.
     let target = loop {
         if cancel.load(Ordering::SeqCst) {
@@ -419,15 +700,47 @@ async fn run_qr_watcher(
             emit("expired", "El código QR caducó. Pulsa «Nuevo QR» para generar otro.", None);
             return;
         }
-        let services = list_services().await;
-        if let Some(svc) = services
-            .into_iter()
-            .find(|s| s.is_pairing() && s.name == service_name)
-        {
-            break svc;
+        if !hint_sent && started.elapsed() >= QR_HINT_AFTER {
+            hint_sent = true;
+            emit(
+                "waiting_hint",
+                "Esperando escaneo… Si el teléfono se queda en «Vinculando», revisa el firewall (UDP 5353) o usa el código manual abajo.",
+                None,
+            );
+        }
+
+        // 1a. Comprobar eventos inmediatos del navegador mDNS nativo en Rust.
+        if let Some((ref rx, _)) = pairing_browse {
+            let mut matched: Option<MdnsService> = None;
+            while let Ok(ev) = rx.try_recv() {
+                if let ServiceEvent::ServiceResolved(info) = ev
+                    && let Some(svc) = resolved_to_mdns_service(&info)
+                    && svc.is_pairing()
+                    && matches_service_name(&svc.name, &service_name)
+                    && matched.as_ref().is_none_or(|m| !m.is_ipv4() && svc.is_ipv4())
+                {
+                    matched = Some(svc);
+                }
+            }
+            if let Some(svc) = matched {
+                break svc;
+            }
+        }
+
+        // 1b. Cada ~1.2 s consultar también `adb mdns services` y `avahi-browse`.
+        if last_fallback_poll.elapsed() >= Duration::from_millis(1200) {
+            last_fallback_poll = Instant::now();
+            let services = list_services().await;
+            if let Some(svc) = services
+                .into_iter()
+                .find(|s| s.is_pairing() && matches_service_name(&s.name, &service_name))
+            {
+                break svc;
+            }
         }
         tokio::time::sleep(QR_POLL_INTERVAL).await;
     };
+    drop(pairing_browse);
 
     if cancel.load(Ordering::SeqCst) {
         return;
@@ -445,12 +758,14 @@ async fn run_qr_watcher(
         Ok(t) => t,
         Err(e) => e,
     };
-    if !pair_out.to_lowercase().contains("successfully paired") {
-        emit(
-            "error",
-            &format!("No se pudo vincular el teléfono: {}", pair_out.trim()),
-            Some(&target.endpoint),
-        );
+    let pair_low = pair_out.to_lowercase();
+    if !pair_low.contains("successfully paired") {
+        let msg = if pair_low.contains("unknown command") {
+            "Tu versión de adb es demasiado antigua para vincular por QR. Actualiza platform-tools o conecta por cable USB.".to_string()
+        } else {
+            format!("No se pudo vincular el teléfono: {}", pair_out.trim())
+        };
+        emit("error", &msg, Some(&target.endpoint));
         return;
     }
 
@@ -540,6 +855,25 @@ adb-v6-test\t_adb-tls-connect._tcp\t[fe80::1]:42000
         assert!(list[2].is_connect());
         assert_eq!(list[2].host, "fe80::1");
         assert_eq!(list[2].port, "42000");
+    }
+
+    #[test]
+    fn parses_avahi_browse_output_and_prefers_ipv4() {
+        let sample = "\
++;wlan0;IPv4;studio-Ab12Cd34Ef;_adb-tls-pairing._tcp;local
+=;wlan0;IPv6;studio-Ab12Cd34Ef;_adb-tls-pairing._tcp;local;Android.local;fe80::1234;37123;\"\"
+=;wlan0;IPv4;studio-Ab12Cd34Ef;_adb-tls-pairing._tcp;local;Android.local;192.168.1.42;37123;\"\"
+=;wlan0;IPv4;adb-TEST\\032PHONE;_adb-tls-connect._tcp;local;Android.local;192.168.1.42;41759;\"\"
+";
+        let parsed = parse_avahi_browse(sample);
+        assert_eq!(parsed.len(), 3);
+        let merged = merge_services([parsed]);
+        assert_eq!(merged.len(), 2);
+        let pair = merged.iter().find(|s| s.is_pairing()).unwrap();
+        assert_eq!(pair.host, "192.168.1.42");
+        assert_eq!(pair.endpoint, "192.168.1.42:37123");
+        let conn = merged.iter().find(|s| s.is_connect()).unwrap();
+        assert_eq!(conn.name, "adb-TEST PHONE");
     }
 
     #[test]

@@ -333,10 +333,17 @@
   async function updateToolStatus() {
     try {
       const status = await window.api.getToolsStatus();
-      if (!status.adb) {
-        showToast('No se encontró adb.exe en la carpeta de la app', 'error');
+      const linux = state.platform === 'linux';
+      if (!status.adb && !status.scrcpy && linux) {
+        showToast('Instala adb y scrcpy en Linux para conectar tu teléfono (ej. sudo apt install adb scrcpy)', 'error');
+      } else if (!status.adb) {
+        showToast(linux
+          ? 'No se encontró adb en Linux (instala adb / android-tools)'
+          : 'No se encontró adb.exe en la carpeta de la app', 'error');
       } else if (!status.scrcpy) {
-        showToast('No se encontró scrcpy.exe en la carpeta de la app', 'warn');
+        showToast(linux
+          ? 'No se encontró scrcpy en Linux (instala scrcpy con tu gestor de paquetes)'
+          : 'No se encontró scrcpy.exe en la carpeta de la app', 'warn');
       }
     } catch (_) {}
   }
@@ -2063,6 +2070,8 @@
         const st = ev.state;
         if (st === 'pairing' || st === 'connecting') {
           setQrStatus('warn', ev.message || 'Conectando…');
+        } else if (st === 'waiting_hint') {
+          setQrStatus('warn', ev.message || 'Esperando escaneo…');
         } else if (st === 'connected') {
           setQrStatus('ok', ev.message || '¡Conectado por Wi-Fi!');
           showToast('Teléfono conectado por Wi-Fi mediante código QR', 'success');

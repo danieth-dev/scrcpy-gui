@@ -1,6 +1,6 @@
 [package]
 name = "scrcpy-gui"
-version = "2.1.4"
+version = "2.1.5"
 description = "scrcpy GUI en Rust"
 authors = ["danieth-dev"]
 license = "Apache-2.0"
@@ -32,6 +32,7 @@ open = "5.3"
 reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "json"] }
 base64 = "0.22"
 qrcode = { version = "0.15", default-features = false, features = ["svg"] }
+mdns-sd = { version = "0.22", default-features = false }
 
 [target.'cfg(windows)'.dependencies]
 libloading = "0.9.0"

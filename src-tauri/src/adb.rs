@@ -141,8 +141,14 @@ where
     let adb_path = find_adb().ok_or_else(|| "adb no encontrado en gui/vendor/scrcpy/ ni en PATH".to_string())?;
 
     let mut cmd = Command::new(&adb_path);
-    if let Some(parent) = adb_path.parent() {
+    if let Some(parent) = adb_path.parent()
+        && parent.join("scrcpy-server").is_file()
+    {
         cmd.current_dir(parent);
+    }
+    #[cfg(not(target_os = "windows"))]
+    if std::env::var_os("ADB_MDNS_OPENSCREEN").is_none() {
+        cmd.env("ADB_MDNS_OPENSCREEN", "1");
     }
     cmd.args(args)
         .stdin(Stdio::null())

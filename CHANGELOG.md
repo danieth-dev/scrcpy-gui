@@ -4,6 +4,15 @@ Todos los cambios notables de **scrcpy GUI** se documentan aquí.
 Formato basado en [Keep a Changelog](https://keepachangelog.com/es-ES/1.1.0/).
 Versionado: [SemVer](https://semver.org/lang/es/).
 
+## [2.1.5] — 2026-12-07
+
+### Añadido
+- **Soporte nativo completo para Linux (x64):** paquetes `.deb` y `.AppImage`, cámara virtual con `v4l2loopback` (`scrcpy --v4l2-sink`), detección automática de `scrcpy`/`adb`/`scrcpy-server` del sistema e inicio automático XDG (`.desktop`).
+- **Descubrimiento mDNS nativo en Rust (`mdns-sd`) + respaldo `avahi-browse`:** el emparejamiento Wi-Fi por código QR ya no depende del demonio mDNS interno de `adb` (que en Linux suele fallar por falta de `libdns_sd.so` o por tener OpenScreen desactivado), prioriza siempre IPv4 sobre IPv6 link-local y usa `/dev/urandom` para generar credenciales en Linux.
+
+### Corregido
+- **QR atascado en «Vinculando dispositivo…» en Linux:** corrige el bloqueo al escanear el QR en Linux, activa `ADB_MDNS_OPENSCREEN=1` al lanzar `adb`, avisa claramente si falta instalar `adb`/`scrcpy` en el sistema en lugar de mostrar un QR inútil, y muestra una pista discreta si un cortafuegos bloquea UDP 5353.
+
 ## [2.1.4] — 2026-12-06
 
 ### Añadido
