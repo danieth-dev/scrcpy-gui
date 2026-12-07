@@ -27,12 +27,9 @@
   // Nav y Vistas
   const navButtons = $$('.nav');
   const views = $$('.view');
-  const sessionsBadge = $('sessionsBadge');
   const appVersion = $('appVersion');
 
   // Titlebar
-  const toolStatusPill = $('toolStatusPill');
-  const toolStatusText = $('toolStatusText');
   const btnMin = $('btnMin');
   const btnMax = $('btnMax');
   const btnClose = $('btnClose');
@@ -42,12 +39,6 @@
   const devicesSub = $('devicesSub');
   const devicesList = $('devicesList');
   const devicesEmpty = $('devicesEmpty');
-  const devicesAlert = $('devicesAlert');
-  const devicesAlertTitle = $('devicesAlertTitle');
-  const devicesAlertMsg = $('devicesAlertMsg');
-  const devicesAlertDetails = $('devicesAlertDetails');
-  const devicesAlertPre = $('devicesAlertPre');
-  const btnRescan = $('btnRescan');
   const btnRefreshEmpty = $('btnRefreshEmpty');
   const btnAddWifi = $('btnAddWifi');
 
@@ -74,9 +65,7 @@
   const wifiModalBody = $('wifiModalBody');
   const wifiModalClose = $('wifiModalClose');
 
-  // En uso
-  const sessionsList = $('sessionsList');
-  const sessionsEmpty = $('sessionsEmpty');
+  // Acciones globales de sesión
   const btnStopAll = $('btnStopAll');
 
   // Ajustes
@@ -194,14 +183,24 @@
   }
 
   function rememberDevice(dev) {
-    if (!dev || !dev.serial) return;
-    state.recents = state.recents.filter((r) => r.serial !== dev.serial);
+    if (!dev || !dev.serial || !dev.isWifi) return;
+    // Las conexiones mDNS se reconectan solas: no guardarlas ni duplicar puertos efímeros.
+    if (dev.serial.includes('_adb-tls-connect') || !dev.serial.includes(':')) return;
+    const ip = dev.ip || dev.serial.split(':')[0];
+    const modelKey = (dev.model || '').trim().toLowerCase();
+    state.recents = state.recents.filter((r) => {
+      if (r.serial === dev.serial) return false;
+      const rIp = r.ip || (r.serial && r.serial.includes(':') ? r.serial.split(':')[0] : '');
+      if (ip && rIp === ip) return false;
+      if (modelKey && (r.model || '').trim().toLowerCase() === modelKey) return false;
+      return true;
+    });
     state.recents.unshift({
       serial: dev.serial,
       model: dev.model || dev.serial,
       brand: dev.brand || 'Android',
-      isWifi: !!dev.isWifi,
-      ip: dev.ip || (dev.serial.includes(':') ? dev.serial.split(':')[0] : ''),
+      isWifi: true,
+      ip,
       lastSeen: Date.now(),
     });
     saveRecents();
@@ -223,21 +222,28 @@
     }, 3500);
   }
 
-  function showAlert(title, msg, details) {
-    if (!devicesAlert) return;
-    devicesAlertTitle.textContent = title;
-    devicesAlertMsg.textContent = msg;
-    if (details) {
-      devicesAlertPre.textContent = details;
-      devicesAlertDetails.style.display = 'block';
-    } else {
-      devicesAlertDetails.style.display = 'none';
+  function summarizeScrcpyError(raw) {
+    const text = String(raw || '');
+    const low = text.toLowerCase();
+    if (low.includes('higher-priority client') || low.includes('camera_in_use') || low.includes('max_cameras_in_use')) {
+      return 'Otra app está usando la cámara del teléfono ahora mismo';
     }
-    devicesAlert.style.display = 'flex';
-  }
-
-  function hideAlert() {
-    if (devicesAlert) devicesAlert.style.display = 'none';
+    if (low.includes('camera disconnected')) {
+      return 'La cámara se desconectó en el teléfono';
+    }
+    if (low.includes('unauthorized')) {
+      return 'Acepta el permiso de depuración USB en tu teléfono';
+    }
+    if (low.includes('device disconnected') || low.includes('device not found') || low.includes('offline')) {
+      return 'Se perdió la conexión con el teléfono';
+    }
+    if (low.includes('too hot') || low.includes('demasiado caliente')) {
+      return text;
+    }
+    if (low.includes('encoder') || low.includes('codec') || low.includes('configure')) {
+      return 'No se pudo iniciar el vídeo con esta configuración';
+    }
+    return 'La sesión se detuvo inesperadamente';
   }
 
   // ── 5. Formateadores y Utilidades ─────────────────────────────────
@@ -322,23 +328,12 @@
   async function updateToolStatus() {
     try {
       const status = await window.api.getToolsStatus();
-      if (status.scrcpy && status.adb) {
-        toolStatusPill.dataset.state = 'ok';
-        toolStatusText.textContent = 'Todo listo';
-        toolStatusPill.title = 'scrcpy y ADB funcionando';
-      } else if (status.adb && !status.scrcpy) {
-        toolStatusPill.dataset.state = 'warn';
-        toolStatusText.textContent = 'Falta scrcpy';
-        toolStatusPill.title = 'No se encontró scrcpy.exe en vendor/scrcpy/ ni en PATH';
-      } else {
-        toolStatusPill.dataset.state = 'error';
-        toolStatusText.textContent = 'Falta ADB';
-        toolStatusPill.title = 'No se encontró adb.exe';
+      if (!status.adb) {
+        showToast('No se encontró adb.exe en la carpeta de la app', 'error');
+      } else if (!status.scrcpy) {
+        showToast('No se encontró scrcpy.exe en la carpeta de la app', 'warn');
       }
-    } catch (_) {
-      toolStatusPill.dataset.state = 'warn';
-      toolStatusText.textContent = 'Desconectado';
-    }
+    } catch (_) {}
   }
 
   // ── 8. Renderizado de Dispositivos ────────────────────────────────
@@ -540,119 +535,13 @@
     syncWifiQrLifecycle();
   }
 
-  // ── 9. En Uso (Sesiones Activas) ──────────────────────────────────
+  // ── 9. Estado de Sesiones Activas (botón Detener todo si hay ≥2) ──
   function renderSessionsUI() {
-    if (!sessionsList) return;
-    sessionsList.innerHTML = '';
-
-    const sessionSerials = Object.keys(state.sessions);
+    if (!btnStopAll) return;
+    const sessionCount = Object.keys(state.sessions).length;
     const hasVcam = !!(state.vcam && state.vcam.running && state.vcam.serial);
-    const count = sessionSerials.length + (hasVcam ? 1 : 0);
-
-    // Actualizar badge en la navegación
-    if (sessionsBadge) {
-      sessionsBadge.textContent = count;
-      sessionsBadge.style.display = count > 0 ? 'grid' : 'none';
-    }
-
-    if (count === 0) {
-      if (sessionsEmpty) sessionsEmpty.style.display = 'block';
-      if (btnStopAll) btnStopAll.style.display = 'none';
-      return;
-    }
-
-    if (sessionsEmpty) sessionsEmpty.style.display = 'none';
-    if (btnStopAll) btnStopAll.style.display = 'inline-flex';
-
-    sessionSerials.forEach((serial) => {
-      const session = state.sessions[serial];
-      const dev = state.devices.find((d) => d.serial === serial) || { serial };
-      const isCam = session.mode === 'camera';
-
-      const card = document.createElement('article');
-      card.className = 'device session';
-      card.dataset.serial = serial;
-      card.dataset.live = 'true';
-      card.innerHTML = `
-        <div class="device-top">
-          <div class="thumb"><svg class="ico"><use href="#i-phone"/></svg></div>
-          <div>
-            <h3>${escHtml(dev.brand ? `${dev.brand} ${dev.model}` : dev.model || serial)}</h3>
-            <span class="serial mono">${escHtml(serial)}</span>
-          </div>
-        </div>
-        <div class="meta">
-          <span class="chip">
-            <svg class="ico"><use href="${isCam ? '#i-camera' : '#i-monitor'}"/></svg>
-            ${isCam ? 'Cámara en ventana' : 'Pantalla'}
-          </span>
-          <span class="chip">
-            <svg class="ico"><use href="${dev.isWifi ? '#i-wifi' : '#i-usb'}"/></svg>
-            ${dev.isWifi ? 'Wi-Fi' : 'USB'}
-          </span>
-        </div>
-        <div class="live-strip" style="display:flex">
-          <span class="tag"><span class="led"></span>En vivo</span>
-          <span class="readout mono">
-            <span class="session-res">${escHtml(session.resolution || 'nativa')}</span>
-            <span>${session.fps || state.settings.maxFps || 30} fps</span>
-            <span class="session-timer" data-timer-kind="window">${formatDuration(session.startedAt)}</span>
-          </span>
-        </div>
-        <div class="actions">
-          <button class="btn btn-danger stop">
-            <svg class="ico"><use href="#i-stop"/></svg>Detener
-          </button>
-        </div>
-      `;
-
-      card.querySelector('.stop').addEventListener('click', () => stopSession(serial));
-      sessionsList.appendChild(card);
-    });
-
-    if (hasVcam) {
-      const serial = state.vcam.serial;
-      const dev = state.devices.find((d) => d.serial === serial) || { serial };
-      const card = document.createElement('article');
-      card.className = 'device session';
-      card.dataset.serial = serial;
-      card.dataset.live = 'true';
-      card.innerHTML = `
-        <div class="device-top">
-          <div class="thumb"><svg class="ico"><use href="#i-vcam"/></svg></div>
-          <div>
-            <h3>${escHtml(dev.brand ? `${dev.brand} ${dev.model}` : dev.model || serial)}</h3>
-            <span class="serial mono">${escHtml(serial)}</span>
-          </div>
-        </div>
-        <div class="meta">
-          <span class="chip" style="color:var(--accent);border-color:var(--accent)">
-            <svg class="ico"><use href="#i-vcam"/></svg>
-            Cámara virtual
-          </span>
-          <span class="chip">
-            <svg class="ico"><use href="${dev.isWifi ? '#i-wifi' : '#i-usb'}"/></svg>
-            ${dev.isWifi ? 'Wi-Fi' : 'USB'}
-          </span>
-        </div>
-        <div class="live-strip" style="display:flex">
-          <span class="tag"><span class="led"></span>Cámara virtual</span>
-          <span class="readout mono">
-            <span class="session-res">${escHtml((state.vcam.resolution || '1920x1080').replace('x', '×'))}</span>
-            <span class="vcam-fps" title="Decodificados: ${state.vcam.decodedFps ?? '—'} fps · Descartados (2 s): ${state.vcam.dropped ?? '—'}">${state.vcam.fps ? state.vcam.fps : '—'} fps</span>
-            <span class="session-timer" data-timer-kind="vcam">${formatDuration(state.vcam.startedAt)}</span>
-          </span>
-        </div>
-        <div class="actions">
-          <button class="btn btn-danger stop">
-            <svg class="ico"><use href="#i-stop"/></svg>Detener
-          </button>
-        </div>
-      `;
-
-      card.querySelector('.stop').addEventListener('click', () => toggleVirtualCam(serial));
-      sessionsList.appendChild(card);
-    }
+    const total = sessionCount + (hasVcam ? 1 : 0);
+    btnStopAll.hidden = total < 2;
   }
 
   // ── 10. Lista de Dispositivos Recientes (Wi-Fi sin conexión) ──────
@@ -663,12 +552,22 @@
     const connected = state.devices || [];
     const connectedSerials = new Set(connected.map((d) => d.serial));
     const connectedIps = new Set(connected.map((d) => d.ip).filter(Boolean));
+    const connectedModels = new Set(
+      connected.map((d) => (d.model || '').trim().toLowerCase()).filter(Boolean)
+    );
 
+    const seenKeys = new Set();
     const offlineRecents = (state.recents || []).filter((item) => {
       if (!item || !item.isWifi || !item.serial || !item.serial.includes(':')) return false;
+      if (item.serial.includes('_adb-tls-connect')) return false;
       if (connectedSerials.has(item.serial)) return false;
       const ip = item.ip || item.serial.split(':')[0];
       if (ip && connectedIps.has(ip)) return false;
+      const modelKey = (item.model || '').trim().toLowerCase();
+      if (modelKey && connectedModels.has(modelKey)) return false;
+      const dedupeKey = modelKey || ip || item.serial;
+      if (seenKeys.has(dedupeKey)) return false;
+      seenKeys.add(dedupeKey);
       return true;
     });
 
@@ -731,7 +630,6 @@
     const opts = getLaunchOptions(mode);
 
     showToast(`Iniciando ${mode === 'camera' ? 'cámara' : 'pantalla'}…`, 'info');
-    hideAlert();
 
     const res = await window.api.launchScrcpy(serial, opts);
     if (res.ok) {
@@ -759,8 +657,8 @@
       renderDeviceCards();
       renderSessionsUI();
     } else {
-      showToast(`Error al iniciar scrcpy: ${res.error}`, 'error');
-      showAlert('Fallo al iniciar sesión en el teléfono', res.error, res.error);
+      console.warn('[scrcpy launch error]', res.error);
+      showToast(summarizeScrcpyError(res.error), 'error');
     }
   }
 
@@ -2065,8 +1963,8 @@
         renderDeviceCards();
         renderSessionsUI();
         if (data.error) {
-          showToast(`scrcpy finalizó con aviso: ${data.error}`, 'warn');
-          showAlert('scrcpy se detuvo con aviso', data.error, data.error);
+          console.warn('[scrcpy stopped]', data.error);
+          showToast(summarizeScrcpyError(data.error), 'warn');
         } else {
           showToast(`Sesión de ${serial} cerrada`, 'info');
         }
@@ -2153,7 +2051,6 @@
     setupModal();
     setupTauriEvents();
 
-    if (btnRescan) btnRescan.addEventListener('click', refreshDevices);
     if (btnRefreshEmpty) btnRefreshEmpty.addEventListener('click', refreshDevices);
     if (btnStopAll) btnStopAll.addEventListener('click', stopAllSessions);
 

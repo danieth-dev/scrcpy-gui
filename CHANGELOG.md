@@ -4,6 +4,16 @@ Todos los cambios notables de **scrcpy GUI** se documentan aquí.
 Formato basado en [Keep a Changelog](https://keepachangelog.com/es-ES/1.1.0/).
 Versionado: [SemVer](https://semver.org/lang/es/).
 
+## [2.1.3] — 2026-12-06
+
+### Cambiado
+- **Interfaz minimalista sin barra lateral ni líneas divisorias:** la navegación pasa a un selector centrado **`Dispositivos | Ajustes`** en la barra superior, liberando 200 px de ancho para toda la aplicación y mostrando Ajustes en dos columnas desde 900 px.
+- **Menos ruido visual:** eliminados la vista redundante *En uso* (`Detener todo` aparece en la cabecera solo cuando hay 2 o más sesiones abiertas), el indicador *Todo listo*, el botón duplicado *Buscar teléfonos* y el panel de logs crudos de error (ahora las incidencias muestran un aviso breve de 1 línea en español).
+
+### Corregido
+- **Recientes Wi-Fi sin duplicados:** agrupa por teléfono/IP y oculta los dispositivos que ya están conectados (incluidos los conectados por mDNS) para no acumular puertos antiguos de depuración inalámbrica.
+- **Parser de `dumpsys media.camera` en Android 13–17:** reconoce cabeceras modernas HAL AIDL/HIDL (`device@1.1/internal/<id> (v1.2) static information`) para detectar correctamente los fps reales por resolución en dispositivos recientes.
+
 ## [2.1.2] — 2026-12-06
 
 ### Añadido
