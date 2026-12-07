@@ -39,6 +39,9 @@ pub struct ScrcpyOptions {
     pub bitrate: Option<u32>,
     pub codec: Option<String>,
     pub orientation: Option<String>,
+    /// Efecto espejo horizontal (izq ↔ der) para la cámara.
+    #[serde(rename = "cameraMirror")]
+    pub camera_mirror: Option<bool>,
     /// "Ver pantalla": lado corto deseado (720, 1080…); 0 = nativa.
     #[serde(rename = "screenRes")]
     pub screen_res: Option<u32>,
@@ -72,6 +75,7 @@ impl ScrcpyOptions {
             zoom: self.camera_zoom,
             torch: self.camera_torch,
             orientation: self.orientation.clone(),
+            mirror: self.camera_mirror,
             throttle: self.throttle,
             quality: self.quality.clone(),
             wifi: false,
@@ -105,6 +109,7 @@ impl ScrcpyOptions {
         o.bitrate = new.bitrate;
         o.codec = new.codec.clone();
         o.orientation = new.orientation.clone();
+        o.camera_mirror = new.camera_mirror;
         o.screen_res = new.screen_res;
         o.screen_fps = new.screen_fps;
         o.quality = new.quality.clone();
@@ -114,10 +119,22 @@ impl ScrcpyOptions {
     /// ¿Cambia algo de "Ver pantalla" que no sea la imagen? (la imagen se
     /// compara con `ScreenProfile::differs`)
     pub fn mirror_differs(&self, other: &ScrcpyOptions) -> bool {
-        self.orientation.as_deref().unwrap_or("0") != other.orientation.as_deref().unwrap_or("0")
+        screen_orientation_arg(self.orientation.as_deref())
+            != screen_orientation_arg(other.orientation.as_deref())
             || self.no_audio != other.no_audio
             || self.stay_awake != other.stay_awake
             || self.screen_off != other.screen_off
+    }
+}
+
+/// Orientación aplicable a `--orientation` en "Ver pantalla".
+/// `"vertical"` es exclusivo de la cámara (la pantalla ya se orienta sola en vertical).
+fn screen_orientation_arg(o: Option<&str>) -> Option<&str> {
+    match o {
+        Some("90") => Some("90"),
+        Some("180") => Some("180"),
+        Some("270") => Some("270"),
+        _ => None,
     }
 }
 
@@ -400,8 +417,8 @@ impl ScrcpyManager {
             if p.torch {
                 args.push("--camera-torch".to_string());
             }
-            if p.orientation != 0 {
-                args.push(format!("--capture-orientation={}", p.orientation));
+            if let Some(orient) = p.capture_orientation_arg() {
+                args.push(format!("--capture-orientation={orient}"));
             }
             args.push(format!("--video-codec={}", p.codec));
             if !compatible
@@ -449,12 +466,10 @@ impl ScrcpyManager {
         }
 
         if !camera_only
-            && let Some(ref o) = options.orientation
-            && o != "0"
-            && !o.is_empty()
+            && let Some(o) = screen_orientation_arg(options.orientation.as_deref())
         {
             args.push("--orientation".to_string());
-            args.push(o.clone());
+            args.push(o.to_string());
         }
 
         let generation = {

@@ -27,7 +27,6 @@
   // Nav y Vistas
   const navButtons = $$('.nav');
   const views = $$('.view');
-  const appVersion = $('appVersion');
 
   // Titlebar
   const btnMin = $('btnMin');
@@ -85,6 +84,7 @@
   const codecRadios = $$('input[name="codec"]');
   const facingRadios = $$('input[name="facing"]');
   const rotRadios = $$('input[name="rot"]');
+  const chkCameraMirror = $('cameraMirror');
   const chkTorch = $('cameraTorch');
   const chkNoAudio = $('noAudio');
   const chkStayAwake = $('stayAwake');
@@ -134,6 +134,7 @@
       screenOff: true,
       cameraFacing: 'front',
       orientation: '0',
+      cameraMirror: false,
       cameraZoom: 1,
       cameraTorch: false,
       deviceProtection: true,
@@ -154,6 +155,9 @@
         merged.preset = null;
         merged.screenRes = 1080;
         merged.screenFps = parsed.maxFps || 60;
+      }
+      if (!['0', 'vertical', '90', '270'].includes(String(merged.orientation))) {
+        merged.orientation = '0';
       }
       return merged;
     } catch (_) {
@@ -619,6 +623,7 @@
       bitrate: s.bitrate || 8,
       codec: s.codec || 'h264',
       orientation: s.orientation || '0',
+      cameraMirror: !!s.cameraMirror,
       screenRes: s.screenRes ?? 0,
       screenFps: s.screenFps || 60,
       quality: s.quality || 'custom',
@@ -1177,7 +1182,7 @@
       r.addEventListener('change', commitSettingsFromUI);
     });
 
-    [chkTorch, chkNoAudio, chkStayAwake, chkScreenOff, chkProtection].forEach((c) => {
+    [chkTorch, chkCameraMirror, chkNoAudio, chkStayAwake, chkScreenOff, chkProtection].forEach((c) => {
       if (c) c.addEventListener('change', commitSettingsFromUI);
     });
 
@@ -1232,7 +1237,6 @@
     // Versión real del ejecutable (Cargo.toml), no un texto fijo en el HTML
     window.api.getAppInfo().then((info) => {
       if (!info || !info.version) return;
-      if (appVersion) appVersion.textContent = `v${info.version}`;
       const aboutVersion = $('aboutVersion');
       if (aboutVersion) aboutVersion.textContent = info.version;
     }).catch(() => {});
@@ -1293,7 +1297,9 @@
 
     codecRadios.forEach((r) => { r.checked = r.value === (s.codec || 'h264'); });
     facingRadios.forEach((r) => { r.checked = r.value === (s.cameraFacing || 'front'); });
-    rotRadios.forEach((r) => { r.checked = r.value === String(s.orientation ?? '0'); });
+    const rotVal = ['0', 'vertical', '90', '270'].includes(String(s.orientation)) ? String(s.orientation) : '0';
+    rotRadios.forEach((r) => { r.checked = r.value === rotVal; });
+    if (chkCameraMirror) chkCameraMirror.checked = !!s.cameraMirror;
 
     if (chkTorch) chkTorch.checked = !!s.cameraTorch;
     if (chkNoAudio) chkNoAudio.checked = !!s.noAudio;
@@ -1323,6 +1329,7 @@
       codec: getRadioVal(codecRadios, 'h264'),
       cameraFacing: getRadioVal(facingRadios, 'front'),
       orientation: getRadioVal(rotRadios, '0'),
+      cameraMirror: chkCameraMirror ? chkCameraMirror.checked : false,
       cameraTorch: chkTorch ? chkTorch.checked : false,
       noAudio: chkNoAudio ? chkNoAudio.checked : true,
       stayAwake: chkStayAwake ? chkStayAwake.checked : true,
@@ -1356,6 +1363,7 @@
       bitrate: s.bitrate || 8,
       codec: s.codec || 'h264',
       orientation: s.orientation || '0',
+      cameraMirror: !!s.cameraMirror,
       screenRes: s.screenRes ?? 0,
       screenFps: s.screenFps || 60,
       quality: s.quality || 'custom',
@@ -1451,6 +1459,10 @@
       `${p.bitrateMbps} Mbps`,
       `cámara ${FACING_LABEL[p.facing] || p.facing}`,
     ];
+    if (p.vertical) parts.push('vertical');
+    else if (p.orientation === 270) parts.push('izquierda');
+    else if (p.orientation === 90) parts.push('derecha');
+    if (p.mirror) parts.push('espejo');
     if (p.zoom > 1) parts.push(`zoom ${Number(p.zoom).toFixed(1)}×`);
     if (p.torch) parts.push('linterna');
     return parts.join(' · ');

@@ -761,8 +761,8 @@ impl VcamManager {
         if prof.torch {
             cam_opts.push_str(" camera_torch=true");
         }
-        if prof.orientation != 0 {
-            cam_opts.push_str(&format!(" capture_orientation={}", prof.orientation));
+        if let Some(orient) = prof.capture_orientation_arg() {
+            cam_opts.push_str(&format!(" capture_orientation={orient}"));
         }
         let mut codec_opts = format!(
             "video_codec={} video_bit_rate={}",

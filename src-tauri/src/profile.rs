@@ -126,6 +126,10 @@ pub struct CameraInfo {
     /// (`dumpsys media.camera`, formato PRIVATE=34 o respaldo YUV_420_888=35).
     #[serde(rename = "sizeMaxFps", default, skip_serializing_if = "Vec::is_empty")]
     pub size_max_fps: Vec<((u32, u32), u32)>,
+    /// Orientación física del sensor (`android.sensor.orientation`: 0/90/180/270),
+    /// es decir, el giro horario necesario para ver la cámara derecha en vertical.
+    #[serde(rename = "sensorOrientation", default, skip_serializing_if = "Option::is_none")]
+    pub sensor_orientation: Option<u32>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -293,6 +297,8 @@ pub struct CameraDumpExtras {
     pub size_max_fps: Vec<((u32, u32), u32)>,
     /// Configuraciones de alta velocidad por resolución con rango fijo `[fps, fps]`.
     pub high_speed: Vec<((u32, u32), Vec<u32>)>,
+    /// `android.sensor.orientation` (0/90/180/270) leído de `dumpsys media.camera`.
+    pub sensor_orientation: Option<u32>,
 }
 
 /// Extrae el ID de cámara de una cabecera de información estática de `dumpsys media.camera`:
@@ -349,12 +355,14 @@ pub fn parse_camera_dumpsys(out: &str) -> HashMap<String, CameraDumpExtras> {
         None,
         MinDurations,
         HighSpeed(usize),
+        SensorOrientation,
     }
 
     struct Acc {
         fmt34: HashMap<(u32, u32), u32>,
         fmt35: HashMap<(u32, u32), u32>,
         hs: HashMap<(u32, u32), Vec<u32>>,
+        sensor_orientation: Option<u32>,
         buf: Vec<i64>,
     }
 
@@ -403,6 +411,13 @@ pub fn parse_camera_dumpsys(out: &str) -> HashMap<String, CameraDumpExtras> {
                     }
                 }
             }
+            Sec::SensorOrientation => {
+                if let Some(&deg) = acc.buf.first()
+                    && matches!(deg, 0 | 90 | 180 | 270)
+                {
+                    acc.sensor_orientation = Some(deg as u32);
+                }
+            }
             Sec::None => {}
         }
         acc.buf.clear();
@@ -420,6 +435,7 @@ pub fn parse_camera_dumpsys(out: &str) -> HashMap<String, CameraDumpExtras> {
                 fmt34: HashMap::new(),
                 fmt35: HashMap::new(),
                 hs: HashMap::new(),
+                sensor_orientation: None,
                 buf: Vec::new(),
             });
             current_cam = Some(id);
@@ -451,6 +467,11 @@ pub fn parse_camera_dumpsys(out: &str) -> HashMap<String, CameraDumpExtras> {
                 0
             };
             sec = Sec::HighSpeed(hint);
+            continue;
+        }
+        if line.contains("android.sensor.orientation") {
+            flush(&current_cam, sec, &mut per_cam);
+            sec = Sec::SensorOrientation;
             continue;
         }
 
@@ -489,15 +510,18 @@ pub fn parse_camera_dumpsys(out: &str) -> HashMap<String, CameraDumpExtras> {
             .collect();
         high_speed.sort_by_key(|&((w, h), _)| std::cmp::Reverse(w as u64 * h as u64));
 
-        if !size_max_fps.is_empty() || !high_speed.is_empty() {
-            result.insert(id, CameraDumpExtras { size_max_fps, high_speed });
+        if !size_max_fps.is_empty() || !high_speed.is_empty() || acc.sensor_orientation.is_some() {
+            result.insert(
+                id,
+                CameraDumpExtras { size_max_fps, high_speed, sensor_orientation: acc.sensor_orientation },
+            );
         }
     }
     result
 }
 
-/// Incorpora las duraciones por tamaño y configuraciones de alta velocidad de
-/// `dumpsys media.camera` en `DeviceCaps`.
+/// Incorpora las duraciones por tamaño, configuraciones de alta velocidad y
+/// orientación del sensor de `dumpsys media.camera` en `DeviceCaps`.
 pub fn merge_camera_dumpsys(caps: &mut DeviceCaps, extras: &HashMap<String, CameraDumpExtras>) {
     for cam in &mut caps.cameras {
         if let Some(ex) = extras.get(&cam.id) {
@@ -506,6 +530,9 @@ pub fn merge_camera_dumpsys(caps: &mut DeviceCaps, extras: &HashMap<String, Came
             }
             if !ex.high_speed.is_empty() {
                 cam.high_speed = ex.high_speed.clone();
+            }
+            if ex.sensor_orientation.is_some() {
+                cam.sensor_orientation = ex.sensor_orientation;
             }
         }
     }
@@ -569,6 +596,7 @@ pub fn parse_caps(out: &str) -> DeviceCaps {
                 zoom_max,
                 high_speed: vec![],
                 size_max_fps: vec![],
+                sensor_orientation: None,
             });
             continue;
         }
@@ -681,6 +709,9 @@ pub struct ProfileRequest {
     #[serde(rename = "cameraTorch")]
     pub torch: Option<bool>,
     pub orientation: Option<String>,
+    /// Efecto espejo horizontal (izq ↔ der) para la cámara.
+    #[serde(rename = "cameraMirror")]
+    pub mirror: Option<bool>,
     /// Nivel de protección térmica/batería (0-2) que fija el backend; la UI
     /// no lo envía.
     #[serde(default, skip_deserializing)]
@@ -744,6 +775,10 @@ pub struct ResolvedProfile {
     pub torch: bool,
     /// 0/90/180/270 (rotación de la captura).
     pub orientation: u32,
+    /// Modo vertical automático (9:16 según la orientación del sensor).
+    pub vertical: bool,
+    /// Efecto espejo horizontal (izq ↔ der) en la cámara.
+    pub mirror: bool,
     /// Ajustes que no se pudieron aplicar tal cual, en lenguaje de usuario.
     pub notes: Vec<String>,
     /// false si no se pudieron leer las capacidades (perfil "a ciegas").
@@ -767,6 +802,29 @@ impl ResolvedProfile {
             || (self.zoom - other.zoom).abs() > 0.01
             || self.torch != other.torch
             || self.orientation != other.orientation
+            || self.mirror != other.mirror
+    }
+
+    /// Token de `--capture-orientation` / `capture_orientation` para scrcpy.
+    /// Aplica primero la rotación (`Normal` / `Izquierda` / `Derecha`) y luego
+    /// el espejo horizontal sobre la imagen ya orientada. En scrcpy `flip<R>`
+    /// hace primero `hflip` y después rota `R` grados en sentido horario, por lo
+    /// que para 90°/270° se compensa con +180° (igual que `sc_orientation_apply`):
+    /// - 0°   + espejo → "flip0"
+    /// - 90°  + espejo → "flip270"  (Derecha + espejo)
+    /// - 270° + espejo → "flip90"   (Izquierda + espejo)
+    pub fn capture_orientation_arg(&self) -> Option<&'static str> {
+        match (self.orientation, self.mirror) {
+            (0, false) => None,
+            (90, false) => Some("90"),
+            (180, false) => Some("180"),
+            (270, false) => Some("270"),
+            (0, true) => Some("flip0"),
+            (90, true) => Some("flip270"),
+            (180, true) => Some("flip180"),
+            (270, true) => Some("flip90"),
+            _ => None,
+        }
     }
 
     /// Dimensiones del vídeo que sale del teléfono (tras rotar).
@@ -929,12 +987,20 @@ pub fn resolve_for_device(
         _ => {}
     }
     let want_zoom = req.zoom.unwrap_or(1.0).clamp(1.0, 100.0) as f32;
-    let orientation = match req.orientation.as_deref() {
+    let vertical = matches!(req.orientation.as_deref(), Some("vertical"));
+    let vertical_orientation_for = |cam: Option<&CameraInfo>, facing: &str| -> u32 {
+        if let Some(deg) = cam.and_then(|c| c.sensor_orientation) {
+            return deg;
+        }
+        if facing == "front" { 270 } else { 90 }
+    };
+    let explicit_orientation = match req.orientation.as_deref() {
         Some("90") => 90,
         Some("180") => 180,
         Some("270") => 270,
         _ => 0,
     };
+    let mirror = req.mirror.unwrap_or(false);
     let codec_ok_for_target = |c: &str| target == Target::Window || c == "h264" || c == "h265";
 
     // Sin capacidades: perfil conservador que funciona en casi cualquier móvil.
@@ -942,6 +1008,7 @@ pub fn resolve_for_device(
         let h = if want_h == u32::MAX { 1080 } else { want_h.min(2160) };
         let w = h * 16 / 9;
         let codec = if codec_ok_for_target(want_codec) { want_codec } else { "h264" };
+        let orientation = if vertical { vertical_orientation_for(None, want_facing) } else { explicit_orientation };
         notes.push("No se pudieron leer las capacidades del teléfono; se usa un perfil estándar".into());
         return ResolvedProfile {
             camera_id: None,
@@ -956,6 +1023,8 @@ pub fn resolve_for_device(
             zoom: want_zoom,
             torch: req.torch.unwrap_or(false) && want_facing == "back",
             orientation,
+            vertical,
+            mirror,
             notes,
             verified: false,
             throttle,
@@ -971,6 +1040,11 @@ pub fn resolve_for_device(
             notes.push(format!("No hay cámara '{want_facing}'; se usa la {}", caps.cameras[0].facing));
             &caps.cameras[0]
         });
+    let orientation = if vertical {
+        vertical_orientation_for(Some(cam), &cam.facing)
+    } else {
+        explicit_orientation
+    };
 
     // 2. Tamaño (se elige primero para saber qué fps reales admite esta resolución)
     let size = {
@@ -1117,6 +1191,8 @@ pub fn resolve_for_device(
         zoom,
         torch,
         orientation,
+        vertical,
+        mirror,
         notes,
         verified: true,
         throttle,
@@ -1620,6 +1696,84 @@ supportedRefreshRates [120.00001, 60.0]
         r.orientation = Some("90".into());
         let p = resolve(Some(&c), &r, Target::Vcam);
         assert_eq!(p.output_size(), (1080, 1920));
+        assert_eq!(p.capture_orientation_arg(), Some("90"));
+    }
+
+    #[test]
+    fn orientation_and_mirror_tokens_compose_in_screen_space() {
+        let c = parse_caps(SAMPLE);
+        let cases = [
+            ("0", false, None, (1920, 1080)),
+            ("270", false, Some("270"), (1080, 1920)),
+            ("90", false, Some("90"), (1080, 1920)),
+            ("0", true, Some("flip0"), (1920, 1080)),
+            // Izquierda (270° CW) + espejo horizontal -> flip90 (Rot_CW(90) ∘ hflip)
+            ("270", true, Some("flip90"), (1080, 1920)),
+            // Derecha (90° CW) + espejo horizontal -> flip270 (Rot_CW(270) ∘ hflip)
+            ("90", true, Some("flip270"), (1080, 1920)),
+        ];
+        for (orient, mirror, expected_arg, expected_size) in cases {
+            let mut r = req("front", 1080, 30, "h264");
+            r.orientation = Some(orient.into());
+            r.mirror = Some(mirror);
+            let p = resolve(Some(&c), &r, Target::Vcam);
+            assert_eq!(p.capture_orientation_arg(), expected_arg, "orient={orient}, mirror={mirror}");
+            assert_eq!(p.output_size(), expected_size, "orient={orient}, mirror={mirror}");
+        }
+
+        let mut a = req("front", 1080, 30, "h264");
+        a.mirror = Some(false);
+        let mut b = a.clone();
+        b.mirror = Some(true);
+        assert!(resolve(Some(&c), &a, Target::Window).differs(&resolve(Some(&c), &b, Target::Window)));
+    }
+
+    #[test]
+    fn vertical_mode_uses_sensor_orientation_and_facing_defaults() {
+        let mut c = parse_caps(SAMPLE);
+        // Sin dumpsys: frontal -> 270°, trasera -> 90°.
+        let mut r_front = req("front", 1080, 30, "h264");
+        r_front.orientation = Some("vertical".into());
+        let pf = resolve(Some(&c), &r_front, Target::Vcam);
+        assert!(pf.vertical);
+        assert_eq!(pf.orientation, 270);
+        assert_eq!(pf.output_size(), (1080, 1920));
+        assert_eq!(pf.capture_orientation_arg(), Some("270"));
+
+        r_front.mirror = Some(true);
+        let pfm = resolve(Some(&c), &r_front, Target::Vcam);
+        assert_eq!(pfm.capture_orientation_arg(), Some("flip90"));
+
+        let mut r_back = req("back", 1080, 30, "h264");
+        r_back.orientation = Some("vertical".into());
+        let pb = resolve(Some(&c), &r_back, Target::Vcam);
+        assert!(pb.vertical);
+        assert_eq!(pb.orientation, 90);
+        assert_eq!(pb.output_size(), (1080, 1920));
+        assert_eq!(pb.capture_orientation_arg(), Some("90"));
+
+        r_back.mirror = Some(true);
+        let pbm = resolve(Some(&c), &r_back, Target::Vcam);
+        assert_eq!(pbm.capture_orientation_arg(), Some("flip270"));
+
+        // Con android.sensor.orientation leído de dumpsys (ej. cámara trasera invertida a 270°):
+        let dump = "\
+== Camera HAL device device@1.1/internal/0 (v1.2) static information: ==
+      android.sensor.orientation (e000e): int32[1]
+          [270 ]
+== Camera HAL device device@1.1/internal/1 (v1.2) static information: ==
+      android.sensor.orientation (e000e): int32[1]
+          [90 ]
+";
+        let extras = parse_camera_dumpsys(dump);
+        assert_eq!(extras.get("0").and_then(|e| e.sensor_orientation), Some(270));
+        assert_eq!(extras.get("1").and_then(|e| e.sensor_orientation), Some(90));
+        merge_camera_dumpsys(&mut c, &extras);
+
+        r_back.mirror = Some(false);
+        let pb_custom = resolve(Some(&c), &r_back, Target::Vcam);
+        assert_eq!(pb_custom.orientation, 270);
+        assert_eq!(pb_custom.capture_orientation_arg(), Some("270"));
     }
 
     const SAMPLE_DUMPSYS: &str = "\

@@ -4,6 +4,17 @@ Todos los cambios notables de **scrcpy GUI** se documentan aquí.
 Formato basado en [Keep a Changelog](https://keepachangelog.com/es-ES/1.1.0/).
 Versionado: [SemVer](https://semver.org/lang/es/).
 
+## [2.1.4] — 2026-12-06
+
+### Añadido
+- **Modo vertical 9:16 automático para cámara:** nueva opción **Vertical** en *Ajustes › Orientación* que lee `android.sensor.orientation` de cada cámara (`270°` frontal / `90°` trasera) para mantener la imagen siempre derecha en vertical al usar el teléfono de pie o alternar entre cámara frontal y trasera.
+- **Efecto espejo para cámara:** nuevo interruptor **Efecto espejo (cámara)** para invertir izquierda y derecha en cámara en ventana y cámara virtual (compatible y combinable con *Normal*, *Vertical*, *Izquierda* y *Derecha* sin invertir el texto de *Ver pantalla*).
+
+### Cambiado
+- **Orientación sin grados técnicos:** se reemplazan `90° / 180° / 270°` por **Normal | Vertical | Izquierda | Derecha**.
+- **Ajustes reorganizados en dos columnas equilibradas:** **Imagen** a la izquierda y **Comportamiento + Cámara virtual** apilados a la derecha, perfiles rápidos más compactos, **Restablecer valores** en la cabecera, selector de conexión automática a ancho completo y pie de página *Acerca de* en una sola fila.
+- **Barra superior aún más limpia:** eliminados el badge `GUI` y el número de versión junto al logo (la versión sigue disponible en *Ajustes*).
+
 ## [2.1.3] — 2026-12-06
 
 ### Cambiado

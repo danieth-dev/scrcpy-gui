@@ -133,23 +133,6 @@ button {
   font-size: 13px;
 }
 
-.brand i {
-  font-style: normal;
-  font-size: 10px;
-  font-weight: 600;
-  color: var(--accent);
-  background: var(--accent-dim);
-  padding: 1px 6px;
-  border-radius: 6px;
-}
-
-.brand .ver {
-  font-size: 11px;
-  font-weight: 400;
-  color: var(--text-3);
-  margin-left: var(--s1);
-}
-
 .brand .logo {
   width: 22px;
   height: 22px;
@@ -261,7 +244,7 @@ button {
 }
 
 .stage > .view {
-  max-width: 1060px;
+  max-width: 1120px;
   margin: 0 auto;
 }
 
@@ -282,6 +265,10 @@ button {
   align-items: center;
   gap: var(--s2);
   flex-wrap: wrap;
+}
+
+.head.head-compact {
+  margin-bottom: var(--s4);
 }
 
 h1 {
@@ -776,13 +763,24 @@ dialog.modal.modal-wide {
 
 .preset label {
   display: grid;
-  gap: var(--s2);
+  gap: 5px;
   height: 100%;
-  padding: var(--s4);
+  padding: 12px 14px;
   background: var(--bg-card);
   border: 1px solid var(--line);
   border-radius: var(--r-md);
   transition: background var(--t-fast), border-color var(--t-fast);
+}
+
+.preset-top {
+  display: flex;
+  align-items: center;
+  gap: var(--s2);
+}
+
+.preset-top .ico {
+  width: 17px;
+  height: 17px;
 }
 
 .preset:hover label {
@@ -825,8 +823,8 @@ dialog.modal.modal-wide {
 
 .panel {
   display: grid;
-  gap: var(--s5);
-  padding: var(--s5);
+  gap: 14px;
+  padding: 18px 20px;
   background: var(--bg-surface);
   border: 1px solid var(--line);
   border-radius: var(--r-lg);
@@ -837,6 +835,21 @@ dialog.modal.modal-wide {
   grid-template-columns: 1fr auto;
   gap: var(--s4);
   align-items: center;
+}
+
+.row.row-stack {
+  grid-template-columns: 1fr;
+  gap: var(--s2);
+}
+
+.seg.seg-full {
+  width: 100%;
+  display: grid;
+  grid-template-columns: repeat(3, 1fr);
+}
+
+.seg.seg-full span {
+  text-align: center;
 }
 
 .row > label, .row > span.lbl {
@@ -1175,32 +1188,85 @@ input.field.mono {
 
 .cols {
   display: grid;
-  grid-template-columns: minmax(0, 1.5fr) minmax(0, 1fr);
+  grid-template-columns: minmax(0, 1.25fr) minmax(0, 1fr);
   gap: var(--s4);
   align-items: start;
-  margin: var(--s5) 0 var(--s4);
+  margin: var(--s4) 0;
+}
+
+.col-stack {
+  display: grid;
+  gap: var(--s4);
 }
 
 .cols .panel {
-  gap: var(--s4);
+  gap: 12px;
 }
 
-.about {
+.panel-head-row {
   display: flex;
-  flex-wrap: wrap;
   align-items: center;
-  gap: var(--s3);
+  justify-content: space-between;
+  gap: var(--s2);
 }
 
-.about p {
-  flex-basis: 100%;
-  color: var(--text-2);
-}
-
-.about .legal {
-  color: var(--text-3);
+.vcam-hint {
   font-size: 12px;
-  margin-left: auto;
+  line-height: 1.45;
+  color: var(--text-3);
+}
+
+.vcam-hint b {
+  color: var(--text-2);
+  font-weight: 600;
+}
+
+.vcam-actions {
+  display: flex;
+  justify-content: flex-start;
+}
+
+.vcam-actions .btn-ghost {
+  margin-left: calc(var(--s4) * -1);
+}
+
+.about-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--s4);
+  flex-wrap: wrap;
+  padding: 14px 20px;
+  background: var(--bg-surface);
+  border: 1px solid var(--line);
+  border-radius: var(--r-lg);
+}
+
+.about-info {
+  display: grid;
+  gap: 2px;
+}
+
+.about-info b {
+  font-size: 13px;
+  font-weight: 600;
+}
+
+.about-info b .mono {
+  color: var(--text-2);
+  font-weight: 400;
+  margin-left: 4px;
+}
+
+.about-info .legal {
+  color: var(--text-3);
+  font-size: 11.5px;
+}
+
+.about-actions {
+  display: flex;
+  align-items: center;
+  gap: var(--s2);
 }
 
 /* ===== 8. MODAL (<dialog> NATIVO) Y NOTIFICACIONES (TOASTS) ===== */
@@ -1348,7 +1414,7 @@ dialog.modal[open]::backdrop {
 
 /* ── Perfil real aplicado (ajustes adaptados al dispositivo) ── */
 .profile-preview {
-  margin-top: var(--s4);
+  margin-top: var(--s2);
   padding: var(--s3) var(--s4);
   border: 1px solid var(--line-strong);
   border-radius: var(--r-md);
@@ -1394,17 +1460,29 @@ dialog.modal[open]::backdrop {
   font-weight: 400;
   line-height: 1.35;
   color: var(--text-3);
-  max-width: 34ch;
+  max-width: 44ch;
+}
+
+.row-stack .lbl .row-hint {
+  max-width: none;
 }
 
 /* ── Ajustes adaptados al teléfono ── */
 .panel .subhead {
-  margin: var(--s2) 0 calc(var(--s2) * -1);
-  font-size: 12px;
+  margin: var(--s2) 0 calc(var(--s1) * -1);
+  padding-top: var(--s2);
+  border-top: 1px solid var(--line);
+  font-size: 11px;
   font-weight: 600;
-  letter-spacing: .04em;
+  letter-spacing: .05em;
   text-transform: uppercase;
-  color: var(--text-2);
+  color: var(--text-3);
+}
+.panel h3 + .subhead,
+.panel .caps-hint + .subhead {
+  margin-top: 0;
+  padding-top: 0;
+  border-top: 0;
 }
 .panel .subhead .hint { text-transform: none; letter-spacing: 0; font-weight: 400; color: var(--text-3); }
 .panel h3 .auto-badge {
