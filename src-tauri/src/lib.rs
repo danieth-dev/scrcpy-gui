@@ -1,5 +1,6 @@
 pub mod adb;
 pub mod commands;
+#[cfg(target_os = "windows")]
 pub mod decoder;
 pub mod health;
 pub mod mdns;

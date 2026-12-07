@@ -6,6 +6,7 @@
     "start": "node scripts/sync-ui.js && tauri dev",
     "dev": "node scripts/sync-ui.js && tauri dev",
     "build": "node scripts/build-release.js",
+    "build:linux": "node scripts/build-release.js --config src-tauri/tauri.linux.conf.json",
     "build:portable": "node scripts/build-portable.js",
     "build:all": "node scripts/build-release.js && node scripts/build-portable.js --skip-build",
     "sync:ui": "node scripts/sync-ui.js",

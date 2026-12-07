@@ -16,7 +16,6 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use serde::Serialize;
 use tauri::{AppHandle, Emitter, Manager};
 
 use crate::health::HealthMonitor;
@@ -30,6 +29,7 @@ use crate::profile::{
     DEVICE_SERVER_PATH,
 };
 use crate::decoder;
+use super::VcamStatus;
 
 const LOG_CAP: usize = 16 * 1024;
 
@@ -236,24 +236,7 @@ impl Drop for UnityCaptureSender {
     }
 }
 
-// ── Tipos públicos ────────────────────────────────────────────────────────
-
-#[derive(Debug, Clone, Serialize)]
-pub struct VcamStatus {
-    pub running: bool,
-    #[serde(rename = "isDriverInstalled")]
-    pub is_driver_installed: bool,
-    /// Filtro de 32 bits (lo usan las apps de 32 bits).
-    #[serde(rename = "isDriver32Installed")]
-    pub is_driver32_installed: bool,
-    pub serial: Option<String>,
-    pub resolution: Option<String>,
-    pub fps: Option<u32>,
-    #[serde(rename = "startedAt")]
-    pub started_at: Option<u64>,
-    pub profile: Option<ResolvedProfile>,
-    pub error: Option<String>,
-}
+// ── Estado interno ────────────────────────────────────────────────────────
 
 struct ActiveVcamSession {
     generation: u64,
@@ -612,6 +595,7 @@ impl VcamManager {
                     running: true,
                     is_driver_installed: driver_installed,
                     is_driver32_installed: driver32_installed,
+                    device_name: None,
                     serial: Some(sess.serial.clone()),
                     resolution: Some(format!("{w}x{h}")),
                     fps: Some(sess.profile.fps),
@@ -624,6 +608,7 @@ impl VcamManager {
                 running: false,
                 is_driver_installed: driver_installed,
                 is_driver32_installed: driver32_installed,
+                device_name: None,
                 serial: None,
                 resolution: None,
                 fps: None,

@@ -1,10 +1,10 @@
 # scrcpy GUI
 
-Controla tu teléfono **Android** desde tu PC con Windows y usa su cámara como **webcam** en Zoom, Meet, Teams, Discord u OBS — **sin instalar ninguna app en el teléfono** y sin tocar la terminal.
+Controla tu teléfono **Android** desde tu PC (**Windows** o **Linux**) y usa su cámara como **webcam** en Zoom, Meet, Teams, Discord u OBS — **sin instalar ninguna app en el teléfono** y sin tocar la terminal.
 
 Funciona por **cable USB** o por **Wi-Fi (escaneando un código QR)**, es gratuita, ligera (~30 MB en reposo) y se adapta automáticamente a lo que tu teléfono puede dar.
 
-> Interfaz independiente y **no oficial** basada en [scrcpy](https://github.com/Genymobile/scrcpy) de Genymobile (Apache-2.0). Añade interfaz gráfica para Windows, cámara virtual integrada, conexión Wi-Fi con QR y ajuste automático para cada teléfono.
+> Interfaz independiente y **no oficial** basada en [scrcpy](https://github.com/Genymobile/scrcpy) de Genymobile (Apache-2.0). Añade interfaz gráfica para Windows y Linux, cámara virtual integrada (Unity Capture / `v4l2loopback`), conexión Wi-Fi con QR y ajuste automático para cada teléfono.
 
 ![Pantalla principal de scrcpy GUI](docs/screenshots/dispositivos.png)
 
@@ -16,10 +16,23 @@ Entra a la **[última versión disponible](https://github.com/danieth-dev/scrcpy
 
 | Opción | Archivo | Para quién es |
 |---|---|---|
-| **Sin instalar (Portable)** | `scrcpy-gui_x.y.z_win64-portable.zip` | Descomprimes en cualquier carpeta y haces doble clic en **`scrcpy-gui.exe`**. Abre al instante sin pedir permisos de Administrador. |
-| **Instalador de Windows** | `scrcpy.GUI_x.y.z_x64-setup.exe` | Instala la app en Windows, crea el acceso directo y deja registrado automáticamente el driver de la cámara virtual. |
+| **Windows · Instalador** | `scrcpy.GUI_x.y.z_x64-setup.exe` | Instala la app en Windows, crea el acceso directo y deja registrado automáticamente el driver de la cámara virtual. |
+| **Windows · Portable** | `scrcpy-gui_x.y.z_win64-portable.zip` | Descomprimes en cualquier carpeta y haces doble clic en **`scrcpy-gui.exe`**. Abre al instante sin pedir permisos de Administrador. |
+| **Linux · Debian / Ubuntu** | `scrcpy-gui_x.y.z_amd64.deb` | Instalable con `sudo apt install ./scrcpy-gui_*.deb`. |
+| **Linux · Universal** | `scrcpy-gui_x.y.z_amd64.AppImage` | `chmod +x` y doble clic en cualquier distribución (Fedora, Arch, Mint, Pop!_OS, etc.). |
 
-Ambos archivos ya traen todo incluido (`scrcpy`, `adb` y librerías). No hace falta descargar nada aparte.
+Los paquetes de **Windows** ya traen todo incluido (`scrcpy`, `adb` y librerías). En **Linux**, la app usa el `scrcpy` y `adb` instalados en tu sistema (y `v4l2loopback` para cámara virtual):
+
+```bash
+# Ubuntu / Debian
+sudo apt install adb scrcpy v4l2loopback-dkms
+
+# Fedora
+sudo dnf install android-tools scrcpy v4l2loopback
+
+# Arch Linux
+sudo pacman -S android-tools scrcpy v4l2loopback-dkms
+```
 
 > **Nota de Windows:** al ser un proyecto independiente y gratuito sin certificado comercial, la primera vez puede aparecer el aviso *«Windows protegió su PC»* (SmartScreen). Pulsa **Más información › Ejecutar de todas formas**.
 
@@ -51,7 +64,7 @@ Ambos archivos ya traen todo incluido (`scrcpy`, `adb` y librerías). No hace fa
 ## Qué puedes hacer
 
 - **Ver y controlar la pantalla:** usa el ratón y el teclado del PC en tu teléfono, con su resolución real y fluidez nativa (60, 90 o 120 Hz).
-- **Usar el teléfono como webcam:** activa la **Cámara virtual** y elige **«Unity Video Capture»** en Zoom, Google Meet, Teams, Discord u OBS. No necesitas OBS ni programas intermedios, y llega hasta 4K si tu cámara lo admite. *(En la edición portable solo hay que pulsar **Instalar driver** una vez en Ajustes › Cámara virtual.)*
+- **Usar el teléfono como webcam:** activa la **Cámara virtual** y elige **«Unity Video Capture»** (Windows) o **«scrcpy Virtual Camera»** vía `v4l2loopback` (Linux) en Zoom, Google Meet, Teams, Discord u OBS. No necesitas OBS ni programas intermedios, y llega hasta 4K si tu cámara lo admite. *(En Windows portable pulsa **Instalar driver** una vez; en Linux pulsa **Activar v4l2loopback** en Ajustes › Cámara virtual.)*
 - **Funciona con cualquier marca de Android:** lee las resoluciones, los fps reales por resolución (habilitando **60 fps** en 1080p/720p cuando el teléfono lo soporta), los formatos con aceleración por hardware, el zoom y la linterna de cada teléfono (Samsung, Xiaomi, Motorola, Pixel, OnePlus, etc.) y se adapta sola; si algún modelo rechaza 60 fps u opciones avanzadas, baja automáticamente a un modo estable.
 - **Perfiles en un clic y cambios en vivo:** elige entre *Máxima calidad* (automático), *Normal*, *Videollamadas*, *Transmisión* o *Juegos*, o ajusta zoom, rotación y linterna al instante sin cerrar la ventana.
 - **Conexión automática opcional:** desde **Ajustes › Comportamiento** puedes hacer que abra la pantalla o la webcam automáticamente nada más conectar el teléfono, que pase a Wi-Fi sola al enchufar el cable, o que arranque oculta en la bandeja al encender Windows.
@@ -66,7 +79,7 @@ Ambos archivos ya traen todo incluido (`scrcpy`, `adb` y librerías). No hace fa
 
 | Requisito | Detalle |
 |---|---|
-| **PC** | Windows 10 u 11 de 64 bits (WebView2 ya viene en Windows). |
+| **PC** | Windows 10/11 (64 bits) o Linux (64 bits con `scrcpy`, `adb` y `v4l2loopback` opcional para webcam). |
 | **Ver y controlar pantalla** | Cualquier Android 5.0 o superior. |
 | **Conectar por Wi-Fi con QR** | Android 11 o superior. |
 | **Cámara en ventana y Webcam** | Android 12 o superior. |
@@ -101,13 +114,13 @@ Salen en `src-tauri/target/release/bundle/nsis/scrcpy GUI_<versión>_x64-setup.e
 | Archivo | Qué hace |
 |---|---|
 | `scrcpy.rs` | Lanza scrcpy para pantalla y cámara en ventana, con fallback compatible y reconexión automática. |
-| `vcam.rs` | Cámara virtual nativa: conecta directo con `scrcpy-server` y envía vídeo a Unity Capture. |
-| `decoder.rs` | Decodificación H.264/H.265 en proceso con las DLL de FFmpeg de scrcpy y conversión YUV→RGBA con SIMD. |
+| `vcam/` | Cámara virtual nativa: `win.rs` (Unity Capture + FFmpeg) y `linux.rs` (`v4l2loopback` vía `scrcpy --v4l2-sink`). |
+| `decoder.rs` | (Windows) Decodificación H.264/H.265 en proceso con las DLL de FFmpeg de scrcpy y conversión YUV→RGBA con SIMD. |
 | `profile.rs` | Lee capacidades reales del teléfono y calcula el mejor perfil para cámara y pantalla. |
 | `health.rs` | Vigila temperatura y batería, y aplica protección térmica con histéresis. |
 | `adb.rs` | Detección de dispositivos (incluidos `unauthorized`), propiedades con caché y conexión Wi-Fi. |
 | `mdns.rs` | Emparejamiento Wi-Fi por código QR y autoconexión automática por mDNS. |
-| `tools.rs` | Localización de herramientas, comprobación de actualizaciones e inicio opcional con Windows. |
+| `tools.rs` | Localización de herramientas, comprobación de actualizaciones e inicio automático (Registro de Windows / XDG `.desktop` en Linux). |
 
 Guía completa de publicación: [docs/RELEASING.md](docs/RELEASING.md) · Historial de cambios: [CHANGELOG.md](CHANGELOG.md).
 

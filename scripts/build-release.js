@@ -37,6 +37,9 @@ const tauriBin = path.join(
 );
 
 const extraArgs = process.argv.slice(2);
+if (process.platform === 'linux' && !extraArgs.includes('--config') && !extraArgs.includes('-c')) {
+  extraArgs.push('--config', 'src-tauri/tauri.linux.conf.json');
+}
 const buildRes = spawnSync(tauriBin, ['build', ...extraArgs], {
   cwd: root,
   stdio: 'inherit',

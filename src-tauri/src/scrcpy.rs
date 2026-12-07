@@ -360,7 +360,7 @@ impl ScrcpyManager {
                 screen_profile: None,
                 ok: false,
                 pid: None,
-                error: Some("scrcpy.exe no encontrado en vendor/scrcpy/ ni en PATH".into()),
+                error: Some("scrcpy no encontrado en vendor/scrcpy/ ni en PATH".into()),
             },
         };
 
@@ -479,8 +479,11 @@ impl ScrcpyManager {
         };
 
         let mut cmd = Command::new(&scrcpy_path);
-        if let Some(parent) = scrcpy_path.parent() {
+        if let Some(parent) = scrcpy_path.parent()
+            && parent.join("scrcpy-server").is_file()
+        {
             cmd.current_dir(parent);
+            cmd.env("SCRCPY_SERVER_PATH", parent.join("scrcpy-server"));
         }
         cmd.args(&args)
             .stdin(Stdio::null())
@@ -767,73 +770,84 @@ async fn reconnect_task(app: AppHandle, serial: String, options: ScrcpyOptions, 
 
 // ── Geometría de la ventana de scrcpy (Win32) ─────────────────────────────
 
-#[repr(C)]
-#[derive(Default)]
-struct Rect {
-    left: i32,
-    top: i32,
-    right: i32,
-    bottom: i32,
-}
+#[cfg(target_os = "windows")]
+mod win_rect {
+    #[repr(C)]
+    #[derive(Default)]
+    struct Rect {
+        left: i32,
+        top: i32,
+        right: i32,
+        bottom: i32,
+    }
 
-#[repr(C)]
-#[derive(Default)]
-struct Point {
-    x: i32,
-    y: i32,
-}
+    #[repr(C)]
+    #[derive(Default)]
+    struct Point {
+        x: i32,
+        y: i32,
+    }
 
-type Hwnd = *mut std::ffi::c_void;
+    type Hwnd = *mut std::ffi::c_void;
 
-#[link(name = "user32")]
-unsafe extern "system" {
-    fn EnumWindows(cb: unsafe extern "system" fn(Hwnd, isize) -> i32, lparam: isize) -> i32;
-    fn GetWindowThreadProcessId(hwnd: Hwnd, pid: *mut u32) -> u32;
-    fn IsWindowVisible(hwnd: Hwnd) -> i32;
-    fn IsIconic(hwnd: Hwnd) -> i32;
-    fn GetClientRect(hwnd: Hwnd, rect: *mut Rect) -> i32;
-    fn ClientToScreen(hwnd: Hwnd, point: *mut Point) -> i32;
-}
+    #[link(name = "user32")]
+    unsafe extern "system" {
+        fn EnumWindows(cb: unsafe extern "system" fn(Hwnd, isize) -> i32, lparam: isize) -> i32;
+        fn GetWindowThreadProcessId(hwnd: Hwnd, pid: *mut u32) -> u32;
+        fn IsWindowVisible(hwnd: Hwnd) -> i32;
+        fn IsIconic(hwnd: Hwnd) -> i32;
+        fn GetClientRect(hwnd: Hwnd, rect: *mut Rect) -> i32;
+        fn ClientToScreen(hwnd: Hwnd, point: *mut Point) -> i32;
+    }
 
-struct FindWindow {
-    pid: u32,
-    found: Hwnd,
-}
+    struct FindWindow {
+        pid: u32,
+        found: Hwnd,
+    }
 
-unsafe extern "system" fn enum_cb(hwnd: Hwnd, lparam: isize) -> i32 {
-    unsafe {
-        let ctx = &mut *(lparam as *mut FindWindow);
-        let mut pid = 0u32;
-        GetWindowThreadProcessId(hwnd, &mut pid);
-        if pid == ctx.pid && IsWindowVisible(hwnd) != 0 {
-            ctx.found = hwnd;
-            return 0; // parar
+    unsafe extern "system" fn enum_cb(hwnd: Hwnd, lparam: isize) -> i32 {
+        unsafe {
+            let ctx = &mut *(lparam as *mut FindWindow);
+            let mut pid = 0u32;
+            GetWindowThreadProcessId(hwnd, &mut pid);
+            if pid == ctx.pid && IsWindowVisible(hwnd) != 0 {
+                ctx.found = hwnd;
+                return 0; // parar
+            }
+            1
         }
-        1
+    }
+
+    /// Área de la ventana visible del proceso (x, y, ancho, alto) en pantalla.
+    pub fn window_rect(pid: u32) -> Option<(i32, i32, u32, u32)> {
+        unsafe {
+            let mut ctx = FindWindow { pid, found: std::ptr::null_mut() };
+            EnumWindows(enum_cb, &mut ctx as *mut FindWindow as isize);
+            let hwnd = ctx.found;
+            if hwnd.is_null() || IsIconic(hwnd) != 0 {
+                return None; // minimizada: que scrcpy decida
+            }
+            let mut r = Rect::default();
+            if GetClientRect(hwnd, &mut r) == 0 {
+                return None;
+            }
+            let mut p = Point::default();
+            if ClientToScreen(hwnd, &mut p) == 0 {
+                return None;
+            }
+            let (w, h) = (r.right - r.left, r.bottom - r.top);
+            if w < 100 || h < 100 {
+                return None;
+            }
+            Some((p.x, p.y, w as u32, h as u32))
+        }
     }
 }
 
-/// Área de la ventana visible del proceso (x, y, ancho, alto) en pantalla.
-fn window_rect(pid: u32) -> Option<(i32, i32, u32, u32)> {
-    unsafe {
-        let mut ctx = FindWindow { pid, found: std::ptr::null_mut() };
-        EnumWindows(enum_cb, &mut ctx as *mut FindWindow as isize);
-        let hwnd = ctx.found;
-        if hwnd.is_null() || IsIconic(hwnd) != 0 {
-            return None; // minimizada: que scrcpy decida
-        }
-        let mut r = Rect::default();
-        if GetClientRect(hwnd, &mut r) == 0 {
-            return None;
-        }
-        let mut p = Point::default();
-        if ClientToScreen(hwnd, &mut p) == 0 {
-            return None;
-        }
-        let (w, h) = (r.right - r.left, r.bottom - r.top);
-        if w < 100 || h < 100 {
-            return None;
-        }
-        Some((p.x, p.y, w as u32, h as u32))
-    }
+#[cfg(target_os = "windows")]
+use win_rect::window_rect;
+
+#[cfg(not(target_os = "windows"))]
+fn window_rect(_pid: u32) -> Option<(i32, i32, u32, u32)> {
+    None
 }

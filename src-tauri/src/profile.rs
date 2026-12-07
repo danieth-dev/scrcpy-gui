@@ -16,8 +16,9 @@ use std::time::Duration;
 use serde::{Deserialize, Serialize};
 use tokio::process::Command;
 
-use crate::tools::{find_adb, find_scrcpy};
+use crate::tools::{find_adb, find_scrcpy, find_scrcpy_server};
 
+#[cfg(target_os = "windows")]
 pub const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 pub const DEVICE_SERVER_PATH: &str = "/data/local/tmp/scrcpy-server.jar";
 
@@ -95,15 +96,16 @@ pub struct Tools {
 }
 
 pub fn tools() -> Result<Tools, String> {
-    let scrcpy = find_scrcpy().ok_or("No se encontró scrcpy.exe")?;
+    let scrcpy = find_scrcpy().ok_or("No se encontró scrcpy (instálalo o añádelo al PATH)")?;
+    #[cfg(target_os = "windows")]
+    let adb_name = "adb.exe";
+    #[cfg(not(target_os = "windows"))]
+    let adb_name = "adb";
     let adb = find_adb()
-        .or_else(|| scrcpy.parent().map(|d| d.join("adb.exe")).filter(|p| p.is_file()))
-        .ok_or("No se encontró adb.exe")?;
-    let server = scrcpy
-        .parent()
-        .map(|d| d.join("scrcpy-server"))
-        .filter(|p| p.is_file())
-        .ok_or("No se encontró el fichero scrcpy-server junto a scrcpy.exe")?;
+        .or_else(|| scrcpy.parent().map(|d| d.join(adb_name)).filter(|p| p.is_file()))
+        .ok_or("No se encontró adb (instálalo o añádelo al PATH)")?;
+    let server = find_scrcpy_server(&scrcpy)
+        .ok_or("No se encontró el fichero scrcpy-server junto a scrcpy ni en /usr/share/scrcpy")?;
     Ok(Tools { scrcpy, adb, server })
 }
 

@@ -1,0 +1,30 @@
+{
+  "bundle": {
+    "targets": [
+      "deb",
+      "appimage"
+    ],
+    "resources": {
+      "../vendor/": null,
+      "../LICENSE": "LICENSE",
+      "../NOTICE": "NOTICE",
+      "../THIRD_PARTY_LICENSES.md": "THIRD_PARTY_LICENSES.md"
+    },
+    "category": "Utility",
+    "shortDescription": "Interfaz gráfica para scrcpy y cámara virtual Android",
+    "longDescription": "Controla tu teléfono Android desde el PC y úsalo como cámara web de alta calidad por USB o Wi-Fi mediante scrcpy y v4l2loopback.",
+    "linux": {
+      "deb": {
+        "section": "utils",
+        "recommends": [
+          "adb",
+          "scrcpy",
+          "v4l2loopback-dkms"
+        ]
+      },
+      "appimage": {
+        "bundleMediaFramework": false
+      }
+    }
+  }
+}

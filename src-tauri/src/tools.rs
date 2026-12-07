@@ -1,4 +1,4 @@
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use serde::{Deserialize, Serialize};
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -17,6 +17,7 @@ pub struct AppInfo {
     pub name: String,
     pub author: String,
     pub homepage: String,
+    pub platform: String,
     pub repository: Option<RepoInfo>,
 }
 
@@ -96,12 +97,59 @@ pub fn resolve_tool(subdir: &str, exe_name: &str) -> Option<PathBuf> {
     None
 }
 
+#[cfg(target_os = "windows")]
+const SCRCPY_BIN: &str = "scrcpy.exe";
+#[cfg(not(target_os = "windows"))]
+const SCRCPY_BIN: &str = "scrcpy";
+
+#[cfg(target_os = "windows")]
+const ADB_BIN: &str = "adb.exe";
+#[cfg(not(target_os = "windows"))]
+const ADB_BIN: &str = "adb";
+
 pub fn find_scrcpy() -> Option<PathBuf> {
-    resolve_tool("scrcpy", "scrcpy.exe")
+    resolve_tool("scrcpy", SCRCPY_BIN)
 }
 
 pub fn find_adb() -> Option<PathBuf> {
-    resolve_tool("scrcpy", "adb.exe")
+    resolve_tool("scrcpy", ADB_BIN)
+}
+
+/// Localiza `scrcpy-server` junto al binario `scrcpy`, por variable de entorno
+/// `SCRCPY_SERVER_PATH` o en las rutas estándar de Linux (`share/scrcpy/`).
+pub fn find_scrcpy_server(scrcpy: &Path) -> Option<PathBuf> {
+    if let Ok(env_path) = std::env::var("SCRCPY_SERVER_PATH") {
+        let p = PathBuf::from(env_path.trim());
+        if p.is_file() {
+            return Some(p);
+        }
+    }
+    if let Some(dir) = scrcpy.parent() {
+        let same_dir = dir.join("scrcpy-server");
+        if same_dir.is_file() {
+            return Some(same_dir);
+        }
+        if let Some(prefix) = dir.parent() {
+            let share = prefix.join("share").join("scrcpy").join("scrcpy-server");
+            if share.is_file() {
+                return Some(share);
+            }
+        }
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        for p in [
+            "/usr/local/share/scrcpy/scrcpy-server",
+            "/usr/share/scrcpy/scrcpy-server",
+            "/app/share/scrcpy/scrcpy-server",
+        ] {
+            let path = PathBuf::from(p);
+            if path.is_file() {
+                return Some(path);
+            }
+        }
+    }
+    None
 }
 
 pub fn get_tools_status() -> ToolsStatus {
@@ -124,6 +172,7 @@ pub fn get_app_info() -> AppInfo {
         name: "scrcpy GUI".to_string(),
         author: "danieth-dev".to_string(),
         homepage: "https://github.com/danieth-dev/scrcpy-gui".to_string(),
+        platform: std::env::consts::OS.to_string(),
         repository: Some(RepoInfo {
             owner: "danieth-dev".to_string(),
             repo: "scrcpy-gui".to_string(),
@@ -268,25 +317,27 @@ pub async fn check_updates() -> UpdateCheckResult {
     }
 }
 
-// ── Inicio automático con Windows (HKCU Run) ──────────────────────────────
+// ── Inicio automático con el sistema ──────────────────────────────────────
 
-const AUTOSTART_KEY: &str = r"HKCU\Software\Microsoft\Windows\CurrentVersion\Run";
-const AUTOSTART_VALUE: &str = "scrcpy GUI";
-
-fn autostart_command(exe: &std::path::Path) -> String {
+#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+fn autostart_command(exe: &Path) -> String {
     format!("\"{}\" --autostart", exe.to_string_lossy())
 }
 
+#[cfg(target_os = "windows")]
+const AUTOSTART_KEY: &str = r"HKCU\Software\Microsoft\Windows\CurrentVersion\Run";
+#[cfg(target_os = "windows")]
+const AUTOSTART_VALUE: &str = "scrcpy GUI";
+
+#[cfg(target_os = "windows")]
 fn reg_cmd() -> std::process::Command {
     let mut cmd = std::process::Command::new("reg.exe");
-    #[cfg(target_os = "windows")]
-    {
-        use std::os::windows::process::CommandExt;
-        cmd.creation_flags(0x0800_0000);
-    }
+    use std::os::windows::process::CommandExt;
+    cmd.creation_flags(0x0800_0000);
     cmd
 }
 
+#[cfg(target_os = "windows")]
 pub fn get_autostart() -> bool {
     reg_cmd()
         .args(["query", AUTOSTART_KEY, "/v", AUTOSTART_VALUE])
@@ -295,6 +346,7 @@ pub fn get_autostart() -> bool {
         .unwrap_or(false)
 }
 
+#[cfg(target_os = "windows")]
 pub fn set_autostart(enabled: bool) -> Result<bool, String> {
     if enabled {
         let exe = std::env::current_exe().map_err(|e| format!("No se pudo localizar el ejecutable: {e}"))?;
@@ -331,6 +383,67 @@ pub fn set_autostart(enabled: bool) -> Result<bool, String> {
     }
 }
 
+#[cfg(not(target_os = "windows"))]
+fn xdg_autostart_file() -> Option<PathBuf> {
+    if let Ok(xdg) = std::env::var("XDG_CONFIG_HOME")
+        && !xdg.trim().is_empty()
+    {
+        return Some(PathBuf::from(xdg).join("autostart").join("scrcpy-gui.desktop"));
+    }
+    let home = std::env::var("HOME").ok()?;
+    Some(PathBuf::from(home).join(".config").join("autostart").join("scrcpy-gui.desktop"))
+}
+
+#[cfg_attr(target_os = "windows", allow(dead_code))]
+fn format_desktop_entry(exe: &Path) -> String {
+    let escaped = exe.to_string_lossy().replace('\\', "\\\\").replace('"', "\\\"");
+    format!(
+        "[Desktop Entry]\n\
+         Type=Application\n\
+         Version=1.0\n\
+         Name=scrcpy GUI\n\
+         Comment=Control de Android y cámara virtual\n\
+         Exec=\"{escaped}\" --autostart\n\
+         Icon=scrcpy-gui\n\
+         Terminal=false\n\
+         Categories=Utility;AudioVideo;\n\
+         X-GNOME-Autostart-enabled=true\n"
+    )
+}
+
+#[cfg(not(target_os = "windows"))]
+pub fn get_autostart() -> bool {
+    xdg_autostart_file().is_some_and(|p| p.is_file())
+}
+
+#[cfg(not(target_os = "windows"))]
+pub fn set_autostart(enabled: bool) -> Result<bool, String> {
+    let desktop = xdg_autostart_file()
+        .ok_or_else(|| "No se pudo localizar el directorio de inicio automático (~/.config/autostart)".to_string())?;
+    if enabled {
+        // En AppImage, current_exe apunta a /tmp/.mount_* (temporal); APPIMAGE es la ruta estable.
+        let exe = std::env::var("APPIMAGE")
+            .ok()
+            .filter(|s| !s.trim().is_empty())
+            .map(PathBuf::from)
+            .or_else(|| std::env::current_exe().ok())
+            .ok_or_else(|| "No se pudo localizar el ejecutable".to_string())?;
+        if let Some(parent) = desktop.parent() {
+            std::fs::create_dir_all(parent)
+                .map_err(|e| format!("No se pudo crear {}: {e}", parent.display()))?;
+        }
+        std::fs::write(&desktop, format_desktop_entry(&exe))
+            .map_err(|e| format!("No se pudo guardar el inicio automático: {e}"))?;
+        Ok(true)
+    } else {
+        if desktop.is_file() {
+            std::fs::remove_file(&desktop)
+                .map_err(|e| format!("No se pudo quitar el inicio automático: {e}"))?;
+        }
+        Ok(false)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -341,7 +454,7 @@ mod tests {
             .join("..")
             .join("vendor")
             .join("scrcpy")
-            .join("scrcpy.exe");
+            .join(SCRCPY_BIN);
         if !vendored.is_file() {
             // En CI o clones limpios vendor/scrcpy está vacío por .gitignore.
             return;
@@ -366,6 +479,14 @@ mod tests {
             autostart_command(&p),
             r#""C:\Program Files\scrcpy GUI\scrcpy-gui.exe" --autostart"#
         );
+    }
+
+    #[test]
+    fn formats_linux_desktop_entry() {
+        let entry = format_desktop_entry(Path::new("/opt/scrcpy GUI/scrcpy-gui.AppImage"));
+        assert!(entry.contains("[Desktop Entry]"));
+        assert!(entry.contains("Exec=\"/opt/scrcpy GUI/scrcpy-gui.AppImage\" --autostart"));
+        assert!(entry.contains("X-GNOME-Autostart-enabled=true"));
     }
 }
 

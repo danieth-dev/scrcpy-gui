@@ -11,7 +11,8 @@
     devices: [],
     discoveredWifi: [],
     sessions: {},         // serial -> { serial, mode, startedAt, resolution, fps, pid }
-    vcam: { running: false, serial: null, isDriverInstalled: false, fps: 0, startedAt: null, resolution: null, profile: null },
+    vcam: { running: false, serial: null, isDriverInstalled: false, deviceName: null, fps: 0, startedAt: null, resolution: null, profile: null },
+    platform: /linux/i.test(navigator.platform || navigator.userAgent || '') ? 'linux' : 'windows',
     selectedDevice: null,
     settings: loadSettings(),
     recents: loadRecents(),
@@ -705,34 +706,47 @@
       state.vcam.running = !!status.running;
       state.vcam.serial = status.serial || null;
       state.vcam.isDriverInstalled = !!status.isDriverInstalled;
+      state.vcam.deviceName = status.deviceName || null;
       state.vcam.fps = status.fps || 0;
       state.vcam.resolution = status.resolution || null;
       state.vcam.profile = status.profile || null;
       state.vcam.startedAt = status.running ? (status.startedAt || state.vcam.startedAt || Date.now()) : null;
 
       if (vcamDriverStatus) {
+        const linux = state.platform === 'linux';
         const has64 = state.vcam.isDriverInstalled;
-        const has32 = !!status.isDriver32Installed;
+        const has32 = linux ? true : !!status.isDriver32Installed;
         const complete = has64 && has32;
         const label = $('btnInstallVcamLabel');
         const hint = $('vcamDriverHint');
         vcamDriverStatus.className = 'chip';
         vcamDriverStatus.style.color = complete ? 'var(--accent)' : 'var(--warn)';
         vcamDriverStatus.style.borderColor = complete ? 'var(--accent)' : 'var(--warn)';
-        vcamDriverStatus.textContent = complete ? 'Instalado'
-          : has64 ? 'Incompleto (falta 32 bits)'
-          : 'No instalado';
-        if (label) label.textContent = complete ? 'Reparar driver' : 'Instalar driver';
+        if (linux) {
+          vcamDriverStatus.textContent = complete ? 'Listo' : 'Sin activar';
+          if (label) label.textContent = complete ? 'Recargar v4l2loopback' : 'Activar v4l2loopback';
+        } else {
+          vcamDriverStatus.textContent = complete ? 'Instalado'
+            : has64 ? 'Incompleto (falta 32 bits)'
+            : 'No instalado';
+          if (label) label.textContent = complete ? 'Reparar driver' : 'Instalar driver';
+        }
         if (btnInstallVcam) {
           btnInstallVcam.classList.toggle('btn-primary', !complete);
           btnInstallVcam.classList.toggle('btn-ghost', complete);
         }
         if (hint) {
-          hint.innerHTML = complete
-            ? 'Se instala junto con la app. En tus programas de videollamada elige la cámara <b>Unity Video Capture</b>. Usa «Reparar» solo si no aparece.'
-            : has64
-              ? 'Las apps de 64 bits ya ven la cámara; algunas de 32 bits no. Pulsa «Instalar driver» para completarlo (pedirá permiso de Administrador).'
-              : 'Sin el driver, Zoom, Meet o OBS no verán la cámara del teléfono. Pulsa «Instalar driver» (pedirá permiso de Administrador).';
+          if (linux) {
+            hint.innerHTML = complete
+              ? `Dispositivo virtual detectado: <b>${escHtml(status.deviceName || 'v4l2loopback')}</b>. Elígelo en OBS, Zoom, Meet o Discord.`
+              : 'Usa <b>v4l2loopback</b> en Linux para exponer el teléfono como webcam. Pulsa «Activar v4l2loopback» (pedirá contraseña del sistema).';
+          } else {
+            hint.innerHTML = complete
+              ? 'Se instala junto con la app. En tus programas de videollamada elige la cámara <b>Unity Video Capture</b>. Usa «Reparar» solo si no aparece.'
+              : has64
+                ? 'Las apps de 64 bits ya ven la cámara; algunas de 32 bits no. Pulsa «Instalar driver» para completarlo (pedirá permiso de Administrador).'
+                : 'Sin el driver, Zoom, Meet o OBS no verán la cámara del teléfono. Pulsa «Instalar driver» (pedirá permiso de Administrador).';
+          }
         }
       }
       renderDeviceCards();
@@ -757,15 +771,26 @@
     }
 
     if (!state.vcam.isDriverInstalled) {
-      const ok = await showConfirmDialog({
+      const linux = state.platform === 'linux';
+      const ok = await showConfirmDialog(linux ? {
+        title: 'Activar cámara virtual (v4l2loopback)',
+        message: 'No se detectó ningún dispositivo v4l2loopback activo en Linux. ¿Quieres cargarlo ahora? El sistema pedirá tu contraseña una sola vez.',
+        okLabel: 'Activar v4l2loopback',
+      } : {
         title: 'Instalar driver de cámara virtual',
         message: 'El driver «Unity Video Capture» aún no está registrado en Windows. ¿Quieres instalarlo ahora? Windows pedirá permiso de Administrador una sola vez.',
         okLabel: 'Instalar driver',
       });
       if (ok) {
-        await window.api.vcamInstallDriver();
-        showToast('Abriendo instalador del driver con permisos de Administrador…', 'info');
-        setTimeout(updateVcamStatus, 4000);
+        const inst = await window.api.vcamInstallDriver();
+        if (inst && inst.ok === false) {
+          showToast(inst.error || 'No se pudo activar la cámara virtual', 'error');
+        } else {
+          showToast(linux
+            ? 'Solicitando permisos para activar v4l2loopback…'
+            : 'Abriendo instalador del driver con permisos de Administrador…', 'info');
+          setTimeout(updateVcamStatus, 3500);
+        }
       }
       return;
     }
@@ -789,7 +814,10 @@
       }
       renderDeviceCards();
       renderSessionsUI();
-      showProfileNotes(res.profile, 'Cámara virtual activa en «Unity Video Capture»');
+      const vcamName = state.platform === 'linux'
+        ? (state.vcam.deviceName || 'v4l2loopback')
+        : 'Unity Video Capture';
+      showProfileNotes(res.profile, `Cámara virtual activa en «${vcamName}»`);
     } else {
       showToast('Error iniciando cámara virtual: ' + (res?.error || 'Desconocido'), 'error');
     }
@@ -1207,12 +1235,13 @@
         chkAutostart.disabled = false;
         if (res && res.ok) {
           chkAutostart.checked = !!res.enabled;
+          const osName = state.platform === 'linux' ? 'el sistema' : 'Windows';
           showToast(res.enabled
-            ? 'scrcpy GUI arrancará en la bandeja al iniciar Windows'
-            : 'Inicio automático con Windows desactivado', 'info');
+            ? `scrcpy GUI arrancará en la bandeja al iniciar ${osName}`
+            : `Inicio automático con ${osName} desactivado`, 'info');
         } else {
           chkAutostart.checked = !want;
-          showToast(res?.error || 'No se pudo cambiar el inicio con Windows', 'error');
+          showToast(res?.error || 'No se pudo cambiar el inicio automático', 'error');
         }
       });
     }
@@ -1234,9 +1263,22 @@
       });
     });
 
-    // Versión real del ejecutable (Cargo.toml), no un texto fijo en el HTML
+    // Versión real del ejecutable (Cargo.toml) y plataforma (windows/linux)
+    const applyPlatformCopy = () => {
+      const lbl = $('autostartLabel');
+      if (lbl && state.platform === 'linux') {
+        lbl.textContent = 'Iniciar con el sistema (en la bandeja)';
+      }
+    };
+    applyPlatformCopy();
     window.api.getAppInfo().then((info) => {
-      if (!info || !info.version) return;
+      if (!info) return;
+      if (info.platform) {
+        state.platform = info.platform;
+        applyPlatformCopy();
+        updateVcamStatus();
+      }
+      if (!info.version) return;
       const aboutVersion = $('aboutVersion');
       if (aboutVersion) aboutVersion.textContent = info.version;
     }).catch(() => {});
@@ -1278,9 +1320,15 @@
 
     if (btnInstallVcam) {
       btnInstallVcam.addEventListener('click', async () => {
-        await window.api.vcamInstallDriver();
-        showToast('Solicitando permisos de Administrador para registrar el driver DirectShow…', 'info');
-        setTimeout(updateVcamStatus, 4000);
+        const res = await window.api.vcamInstallDriver();
+        if (res && res.ok === false) {
+          showToast(res.error || 'No se pudo activar la cámara virtual', 'error');
+          return;
+        }
+        showToast(state.platform === 'linux'
+          ? 'Solicitando permisos para activar v4l2loopback…'
+          : 'Solicitando permisos de Administrador para registrar el driver DirectShow…', 'info');
+        setTimeout(updateVcamStatus, 3500);
       });
     }
 
