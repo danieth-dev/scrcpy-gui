@@ -16,7 +16,7 @@ use std::time::Duration;
 use serde::{Deserialize, Serialize};
 use tokio::process::Command;
 
-use crate::tools::{find_adb, find_scrcpy, find_scrcpy_server};
+use crate::tools::{find_adb, find_scrcpy, find_scrcpy_server, sanitize_host_cmd};
 
 #[cfg(target_os = "windows")]
 pub const CREATE_NO_WINDOW: u32 = 0x0800_0000;
@@ -25,6 +25,7 @@ pub const DEVICE_SERVER_PATH: &str = "/data/local/tmp/scrcpy-server.jar";
 // ── Utilidades de proceso compartidas ─────────────────────────────────────
 
 pub fn no_window(cmd: &mut Command) -> &mut Command {
+    sanitize_host_cmd(cmd);
     #[cfg(target_os = "windows")]
     cmd.creation_flags(CREATE_NO_WINDOW);
     cmd
@@ -67,6 +68,20 @@ pub async fn scrcpy_version(scrcpy: &Path) -> Result<String, String> {
         .ok_or_else(|| "No se pudo leer la versión de scrcpy".to_string())?;
     cache.lock().unwrap().insert(scrcpy.to_path_buf(), v.clone());
     Ok(v)
+}
+
+/// Extrae `(major, minor)` de una versión tipo `"1.25"`, `"2.4"`, `"3.1.1"` o `"4.1"`.
+pub fn parse_scrcpy_semver(v: &str) -> (u32, u32) {
+    let mut parts = v.trim().trim_start_matches('v').split('.');
+    let major = parts
+        .next()
+        .and_then(|s| s.chars().take_while(|c| c.is_ascii_digit()).collect::<String>().parse().ok())
+        .unwrap_or(0);
+    let minor = parts
+        .next()
+        .and_then(|s| s.chars().take_while(|c| c.is_ascii_digit()).collect::<String>().parse().ok())
+        .unwrap_or(0);
+    (major, minor)
 }
 
 /// Espera a que el teléfono vuelva a estar disponible en adb (tras un corte de
@@ -636,26 +651,32 @@ pub async fn device_caps(serial: &str) -> Result<DeviceCaps, String> {
     }
     let t = tools()?;
     let version = scrcpy_version(&t.scrcpy).await?;
-    let server = t.server.to_string_lossy().to_string();
-    run_adb(&t.adb, &["-s", serial, "push", &server, DEVICE_SERVER_PATH]).await?;
-    let cmd = format!(
-        "CLASSPATH={DEVICE_SERVER_PATH} app_process / com.genymobile.scrcpy.Server {version} \
-         log_level=info list_encoders=true list_camera_sizes=true"
-    );
-    let fut = no_window(Command::new(&t.adb).args(["-s", serial, "shell", &cmd]))
-        .stdin(Stdio::null())
-        .kill_on_drop(true)
-        .output();
-    let out = tokio::time::timeout(Duration::from_secs(12), fut)
-        .await
-        .map_err(|_| "Tiempo agotado consultando las capacidades del dispositivo".to_string())?
-        .map_err(|e| format!("Error consultando capacidades: {e}"))?;
-    let text = format!(
-        "{}\n{}",
-        String::from_utf8_lossy(&out.stdout),
-        String::from_utf8_lossy(&out.stderr)
-    );
-    let mut caps = parse_caps(&text);
+    let ver = parse_scrcpy_semver(&version);
+    let mut caps = if ver >= (2, 0) {
+        let server = t.server.to_string_lossy().to_string();
+        run_adb(&t.adb, &["-s", serial, "push", &server, DEVICE_SERVER_PATH]).await?;
+        let cam_flag = if ver >= (2, 2) { " list_camera_sizes=true" } else { "" };
+        let cmd = format!(
+            "CLASSPATH={DEVICE_SERVER_PATH} app_process / com.genymobile.scrcpy.Server {version} \
+             log_level=info list_encoders=true{cam_flag}"
+        );
+        let fut = no_window(Command::new(&t.adb).args(["-s", serial, "shell", &cmd]))
+            .stdin(Stdio::null())
+            .kill_on_drop(true)
+            .output();
+        let out = tokio::time::timeout(Duration::from_secs(12), fut)
+            .await
+            .map_err(|_| "Tiempo agotado consultando las capacidades del dispositivo".to_string())?
+            .map_err(|e| format!("Error consultando capacidades: {e}"))?;
+        let text = format!(
+            "{}\n{}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+        parse_caps(&text)
+    } else {
+        DeviceCaps { cameras: vec![], encoders: vec![], display: None }
+    };
     // Pantalla: tamaño en uso y refresco (compatible desde Android 5 hasta 16).
     let disp_cmd = "wm size; dumpsys display 2>/dev/null | grep 'supported' 2>/dev/null; true";
     if let Ok(Ok(out)) = tokio::time::timeout(
@@ -679,7 +700,7 @@ pub async fn device_caps(serial: &str) -> Result<DeviceCaps, String> {
         let extras = parse_camera_dumpsys(&dump);
         merge_camera_dumpsys(&mut caps, &extras);
     }
-    if caps.cameras.is_empty() && caps.encoders.is_empty() {
+    if caps.cameras.is_empty() && caps.encoders.is_empty() && caps.display.is_none() {
         return Err("El dispositivo no informó cámaras ni codificadores".into());
     }
     caps_cache().lock().unwrap().insert(serial.to_string(), caps.clone());
@@ -1776,6 +1797,14 @@ supportedRefreshRates [120.00001, 60.0]
         let pb_custom = resolve(Some(&c), &r_back, Target::Vcam);
         assert_eq!(pb_custom.orientation, 270);
         assert_eq!(pb_custom.capture_orientation_arg(), Some("270"));
+    }
+
+    #[test]
+    fn parses_scrcpy_semver_variants() {
+        assert_eq!(parse_scrcpy_semver("1.25"), (1, 25));
+        assert_eq!(parse_scrcpy_semver("2.4"), (2, 4));
+        assert_eq!(parse_scrcpy_semver("3.1.1"), (3, 1));
+        assert_eq!(parse_scrcpy_semver("v4.1-beta"), (4, 1));
     }
 
     const SAMPLE_DUMPSYS: &str = "\

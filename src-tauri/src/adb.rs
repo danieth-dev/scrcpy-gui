@@ -7,7 +7,7 @@ use serde::{Deserialize, Serialize};
 use tokio::process::Command;
 use tokio::time::timeout;
 
-use crate::tools::find_adb;
+use crate::tools::{find_adb, sanitize_host_cmd};
 
 const DEFAULT_TIMEOUT_MS: u64 = 8000;
 
@@ -141,6 +141,7 @@ where
     let adb_path = find_adb().ok_or_else(|| "adb no encontrado en gui/vendor/scrcpy/ ni en PATH".to_string())?;
 
     let mut cmd = Command::new(&adb_path);
+    sanitize_host_cmd(&mut cmd);
     if let Some(parent) = adb_path.parent()
         && parent.join("scrcpy-server").is_file()
     {

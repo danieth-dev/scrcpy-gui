@@ -4,6 +4,14 @@ Todos los cambios notables de **scrcpy GUI** se documentan aquí.
 Formato basado en [Keep a Changelog](https://keepachangelog.com/es-ES/1.1.0/).
 Versionado: [SemVer](https://semver.org/lang/es/).
 
+## [2.1.6] — 2026-12-07
+
+### Corregido (Linux / AppImage)
+- **Pantalla y cámara bloqueadas al abrir desde `.AppImage` en Linux:** limpia las variables del entorno interno de AppImage (`LD_LIBRARY_PATH`, `GTK_PATH`, `QT_PLUGIN_PATH`, `APPDIR`, etc.) antes de lanzar `scrcpy`, `adb`, `avahi-browse` y `pkexec`, evitando choques de librerías `.so` contra el sistema anfitrión.
+- **Compatibilidad total con `scrcpy 1.x`, `2.x` y `3.x+` en Linux:** detecta la versión real de `scrcpy --version` y adapta automáticamente los parámetros (`--bit-rate`/`--rotation` para `scrcpy 1.25` de Ubuntu/Debian/Mint, `--display-orientation` para `2.0–2.5`, `--orientation`/`--capture-orientation` para `2.6+` y `--camera-zoom`/`--camera-torch` para `3.3+`), eliminando `--video-buffer=0` redundante y pasando la variable `ADB` exacta al proceso hijo.
+- **Respaldo automático Wayland → X11:** si `scrcpy` falla al abrir la ventana SDL bajo Wayland en Linux, reintenta automáticamente con `SDL_VIDEODRIVER=x11`.
+- **Mensajes de error claros:** en lugar de ocultar fallos de arranque bajo «La sesión se detuvo inesperadamente», muestra en una línea la causa concreta (versión antigua de `scrcpy`, librería, SDL o primera línea `ERROR:`).
+
 ## [2.1.5] — 2026-12-07
 
 ### Añadido

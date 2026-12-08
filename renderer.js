@@ -228,7 +228,7 @@
   }
 
   function summarizeScrcpyError(raw) {
-    const text = String(raw || '');
+    const text = String(raw || '').trim();
     const low = text.toLowerCase();
     if (low.includes('higher-priority client') || low.includes('camera_in_use') || low.includes('max_cameras_in_use')) {
       return 'Otra app está usando la cámara del teléfono ahora mismo';
@@ -242,11 +242,30 @@
     if (low.includes('device disconnected') || low.includes('device not found') || low.includes('offline')) {
       return 'Se perdió la conexión con el teléfono';
     }
-    if (low.includes('too hot') || low.includes('demasiado caliente')) {
+    if (low.includes('too hot') || low.includes('demasiado caliente')
+      || low.includes('no incluye modo cámara') || low.includes('no soporta cámara')
+      || low.includes('no encontrado')) {
       return text;
+    }
+    if (low.includes('unrecognized option') || low.includes('unknown option') || low.includes('invalid option')) {
+      return 'Tu versión de scrcpy es antigua para esta opción (actualiza scrcpy)';
+    }
+    if (low.includes('symbol lookup error') || low.includes('cannot open shared object') || low.includes('glibc_')) {
+      return 'Error de librerías al lanzar scrcpy del sistema';
+    }
+    if (low.includes('could not find scrcpy-server') || low.includes('scrcpy-server')) {
+      return 'No se encontró scrcpy-server junto a scrcpy';
+    }
+    if (low.includes('sdl') || low.includes('wayland') || low.includes('no available video device')) {
+      return 'No se pudo abrir la ventana gráfica de scrcpy (SDL/Wayland/X11)';
     }
     if (low.includes('encoder') || low.includes('codec') || low.includes('configure')) {
       return 'No se pudo iniciar el vídeo con esta configuración';
+    }
+    const errLine = text.split(/\r?\n/).map((l) => l.trim()).find((l) => /^error:/i.test(l) || /^scrcpy:/i.test(l));
+    if (errLine) {
+      const clean = errLine.replace(/^error:\s*/i, '').trim();
+      return clean.length > 110 ? `${clean.slice(0, 107)}…` : clean;
     }
     return 'La sesión se detuvo inesperadamente';
   }

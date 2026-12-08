@@ -48,6 +48,7 @@ pub(crate) fn build_v4l2_scrcpy_args(
     serial: &str,
     v4l2_sink: &str,
     prof: &ResolvedProfile,
+    scrcpy_ver: (u32, u32),
     compatible: bool,
 ) -> Vec<String> {
     let mut args = vec![
@@ -73,13 +74,15 @@ pub(crate) fn build_v4l2_scrcpy_args(
     if prof.high_speed {
         args.push("--camera-high-speed".to_string());
     }
-    if prof.zoom > 1.0 {
+    if !compatible && prof.zoom > 1.0 && scrcpy_ver >= (3, 3) {
         args.push(format!("--camera-zoom={}", prof.zoom));
     }
-    if prof.torch {
+    if !compatible && prof.torch && scrcpy_ver >= (3, 3) {
         args.push("--camera-torch".to_string());
     }
-    if let Some(orient) = prof.capture_orientation_arg() {
+    if scrcpy_ver >= (2, 6)
+        && let Some(orient) = prof.capture_orientation_arg()
+    {
         args.push(format!("--capture-orientation={orient}"));
     }
     let codec = if compatible { "h264" } else { prof.codec.as_str() };
@@ -90,7 +93,6 @@ pub(crate) fn build_v4l2_scrcpy_args(
         args.push(format!("--video-encoder={enc}"));
     }
     args.push(format!("--video-bit-rate={}M", prof.bitrate_mbps));
-    args.push("--video-buffer=0".to_string());
     if !compatible {
         args.push("--video-codec-options=low-latency=1,max-bframes=0".to_string());
     }
@@ -154,7 +156,7 @@ mod tests {
             verified: true,
             throttle: 0,
         };
-        let args = build_v4l2_scrcpy_args("SER123", "/dev/video10", &prof, false);
+        let args = build_v4l2_scrcpy_args("SER123", "/dev/video10", &prof, (4, 1), false);
         assert!(args.contains(&"--no-window".to_string()));
         assert!(args.contains(&"--v4l2-sink=/dev/video10".to_string()));
         assert!(args.contains(&"--camera-id=1".to_string()));
@@ -163,9 +165,10 @@ mod tests {
         assert!(args.contains(&"--capture-orientation=flip90".to_string()));
         assert!(args.contains(&"--video-encoder=c2.android.hevc.encoder".to_string()));
 
-        let compat = build_v4l2_scrcpy_args("SER123", "/dev/video10", &prof, true);
+        let compat = build_v4l2_scrcpy_args("SER123", "/dev/video10", &prof, (3, 1), true);
         assert!(compat.contains(&"--video-codec=h264".to_string()));
         assert!(!compat.iter().any(|a| a.starts_with("--video-encoder=")));
         assert!(!compat.iter().any(|a| a.starts_with("--video-codec-options=")));
+        assert!(!compat.iter().any(|a| a.starts_with("--camera-zoom=")));
     }
 }

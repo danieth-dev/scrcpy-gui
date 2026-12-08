@@ -12,7 +12,7 @@ use tokio::sync::Mutex;
 
 use crate::adb::{adb_quiet, is_ip_serial, is_valid_serial};
 use crate::profile::{self, ProfileRequest, ResolvedProfile, ScreenProfile, ScreenRequest, Target};
-use crate::tools::find_scrcpy;
+use crate::tools::{find_adb, find_scrcpy, sanitize_host_cmd};
 
 #[derive(Debug, Clone, Default, Deserialize)]
 pub struct ScrcpyOptions {
@@ -61,6 +61,9 @@ pub struct ScrcpyOptions {
     /// teléfonos que rechazan opciones de baja latencia o codificadores forzados.
     #[serde(default, skip_deserializing)]
     pub compatible_mode: bool,
+    /// En Linux, fuerza `SDL_VIDEODRIVER=x11` si Wayland falla al abrir la ventana.
+    #[serde(default, skip_deserializing)]
+    pub force_x11: bool,
 }
 
 impl ScrcpyOptions {
@@ -228,6 +231,21 @@ fn should_retry_compatible(log: &str) -> bool {
         || low.contains("low-latency")
         || low.contains("bframes")
         || low.contains("mediacodec")
+        || low.contains("unrecognized option")
+        || low.contains("unknown option")
+        || low.contains("invalid option")
+}
+
+/// ¿El fallo inmediato en Linux sugiere un problema de SDL con Wayland?
+#[cfg(not(target_os = "windows"))]
+fn should_retry_x11(log: &str) -> bool {
+    let low = log.to_ascii_lowercase();
+    low.contains("sdl")
+        || low.contains("wayland")
+        || low.contains("no available video device")
+        || low.contains("could not initialize")
+        || low.contains("could not create window")
+        || low.contains("could not create renderer")
 }
 
 impl ScrcpyManager {
@@ -335,6 +353,16 @@ impl ScrcpyManager {
                 return res;
             }
         }
+        #[cfg(not(target_os = "windows"))]
+        if !options.force_x11 && res.error.as_deref().is_some_and(should_retry_x11) {
+            let mut x11_opts = options.clone();
+            x11_opts.force_x11 = true;
+            let x11_res = self.launch_attempt(app.clone(), serial.clone(), x11_opts).await;
+            if x11_res.ok {
+                return x11_res;
+            }
+            res = x11_res;
+        }
         if !options.compatible_mode && res.error.as_deref().is_some_and(should_retry_compatible) {
             let mut fallback = options;
             fallback.compatible_mode = true;
@@ -373,6 +401,11 @@ impl ScrcpyManager {
             }
         }
 
+        let scrcpy_ver_str = profile::scrcpy_version(&scrcpy_path)
+            .await
+            .unwrap_or_else(|_| "3.0".to_string());
+        let scrcpy_ver = profile::parse_scrcpy_semver(&scrcpy_ver_str);
+
         let compatible = options.compatible_mode;
         let options_for_session = options.clone();
         let mut args: Vec<String> = vec![
@@ -392,6 +425,17 @@ impl ScrcpyManager {
         let mut applied_screen: Option<ScreenProfile> = None;
         let camera_only = options.camera_only.unwrap_or(false);
         if camera_only {
+            if scrcpy_ver < (2, 2) {
+                return LaunchResult {
+                    profile: None,
+                    screen_profile: None,
+                    ok: false,
+                    pid: None,
+                    error: Some(format!(
+                        "Tu scrcpy instalado es v{scrcpy_ver_str} y no incluye modo cámara (requiere scrcpy 2.2+). Actualiza scrcpy o usa «Ver pantalla»."
+                    )),
+                };
+            }
             // Mismo resolvedor que la cámara virtual: ajustes de la UI ->
             // configuración que el teléfono soporta de verdad.
             let req = options.profile_request();
@@ -411,65 +455,36 @@ impl ScrcpyManager {
             if p.high_speed {
                 args.push("--camera-high-speed".to_string());
             }
-            if p.zoom > 1.0 {
+            if !compatible && p.zoom > 1.0 && scrcpy_ver >= (3, 3) {
                 args.push(format!("--camera-zoom={}", p.zoom));
             }
-            if p.torch {
+            if !compatible && p.torch && scrcpy_ver >= (3, 3) {
                 args.push("--camera-torch".to_string());
             }
-            if let Some(orient) = p.capture_orientation_arg() {
+            if scrcpy_ver >= (2, 6)
+                && let Some(orient) = p.capture_orientation_arg()
+            {
                 args.push(format!("--capture-orientation={orient}"));
             }
-            args.push(format!("--video-codec={}", p.codec));
-            if !compatible
-                && let Some(enc) = &p.encoder
-            {
-                args.push(format!("--video-encoder={enc}"));
+            if !compatible {
+                args.push(format!("--video-codec={}", p.codec));
+                if let Some(enc) = &p.encoder {
+                    args.push(format!("--video-encoder={enc}"));
+                }
+                args.push("--video-codec-options=low-latency=1,max-bframes=0".to_string());
             }
             args.push(format!("--video-bit-rate={}M", p.bitrate_mbps));
             applied_profile = Some(p);
         } else {
-            if options.no_audio.unwrap_or(false) {
-                args.push("--no-audio".to_string());
-            }
-            if options.stay_awake.unwrap_or(false) {
-                args.push("--stay-awake".to_string());
-            }
-            if options.screen_off.unwrap_or(false) {
-                args.push("--turn-screen-off".to_string());
-            }
             // Imagen adaptada a la pantalla de este teléfono (resolución por
             // lado corto, fps ≤ refresco, códec por hardware).
             let mut sp = profile::resolve_screen_for(&serial, &options.screen_request()).await;
-            if compatible {
+            if compatible || scrcpy_ver < (2, 0) {
                 sp.codec = "h264".into();
                 sp.encoder = None;
             }
-            if sp.max_size > 0 {
-                args.push(format!("--max-size={}", sp.max_size));
-            }
-            args.push(format!("--max-fps={}", sp.fps));
-            args.push(format!("--video-codec={}", sp.codec));
-            if !compatible
-                && let Some(enc) = &sp.encoder
-            {
-                args.push(format!("--video-encoder={enc}"));
-            }
-            args.push(format!("--video-bit-rate={}M", sp.bitrate_mbps));
+            append_screen_args(&mut args, &options, &sp, scrcpy_ver, compatible);
             applied_screen = Some(sp);
-
-        }
-
-        args.push("--video-buffer=0".to_string());
-        if !compatible {
-            args.push("--video-codec-options=low-latency=1,max-bframes=0".to_string());
-        }
-
-        if !camera_only
-            && let Some(o) = screen_orientation_arg(options.orientation.as_deref())
-        {
-            args.push("--orientation".to_string());
-            args.push(o.to_string());
         }
 
         let generation = {
@@ -479,11 +494,19 @@ impl ScrcpyManager {
         };
 
         let mut cmd = Command::new(&scrcpy_path);
+        sanitize_host_cmd(&mut cmd);
         if let Some(parent) = scrcpy_path.parent()
             && parent.join("scrcpy-server").is_file()
         {
             cmd.current_dir(parent);
             cmd.env("SCRCPY_SERVER_PATH", parent.join("scrcpy-server"));
+        }
+        if let Some(adb_path) = find_adb() {
+            cmd.env("ADB", adb_path);
+        }
+        #[cfg(not(target_os = "windows"))]
+        if options.force_x11 {
+            cmd.env("SDL_VIDEODRIVER", "x11");
         }
         cmd.args(&args)
             .stdin(Stdio::null())
@@ -850,4 +873,107 @@ use win_rect::window_rect;
 #[cfg(not(target_os = "windows"))]
 fn window_rect(_pid: u32) -> Option<(i32, i32, u32, u32)> {
     None
+}
+
+/// Añade los argumentos de «Ver pantalla» compatibles con la versión real de `scrcpy`
+/// (1.x de Ubuntu/Debian/Mint, 2.0–2.5, y 2.6+/3.x/4.x).
+fn append_screen_args(
+    args: &mut Vec<String>,
+    options: &ScrcpyOptions,
+    sp: &ScreenProfile,
+    scrcpy_ver: (u32, u32),
+    compatible: bool,
+) {
+    if options.stay_awake.unwrap_or(false) {
+        args.push("--stay-awake".to_string());
+    }
+    if options.screen_off.unwrap_or(false) {
+        args.push("--turn-screen-off".to_string());
+    }
+    if sp.max_size > 0 {
+        args.push(format!("--max-size={}", sp.max_size));
+    }
+    args.push(format!("--max-fps={}", sp.fps));
+
+    if scrcpy_ver < (2, 0) {
+        // scrcpy 1.x (p. ej. 1.21/1.25 de apt en Ubuntu/Debian/Mint):
+        // no tiene audio ni `--video-codec`/`--video-bit-rate`/`--orientation`.
+        args.push(format!("--bit-rate={}M", sp.bitrate_mbps));
+        if let Some(o) = screen_orientation_arg(options.orientation.as_deref()) {
+            let rot = match o {
+                "90" => "1",
+                "180" => "2",
+                "270" => "3",
+                _ => "0",
+            };
+            args.push(format!("--rotation={rot}"));
+        }
+        return;
+    }
+
+    if options.no_audio.unwrap_or(false) {
+        args.push("--no-audio".to_string());
+    }
+    if !compatible {
+        args.push(format!("--video-codec={}", sp.codec));
+        if let Some(enc) = &sp.encoder {
+            args.push(format!("--video-encoder={enc}"));
+        }
+        args.push("--video-codec-options=low-latency=1,max-bframes=0".to_string());
+    }
+    args.push(format!("--video-bit-rate={}M", sp.bitrate_mbps));
+
+    if let Some(o) = screen_orientation_arg(options.orientation.as_deref()) {
+        if scrcpy_ver >= (2, 6) {
+            args.push("--orientation".to_string());
+            args.push(o.to_string());
+        } else {
+            args.push(format!("--display-orientation={o}"));
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn builds_valid_screen_args_for_scrcpy_1x_and_modern() {
+        let opts = ScrcpyOptions {
+            no_audio: Some(true),
+            stay_awake: Some(true),
+            screen_off: Some(false),
+            orientation: Some("90".into()),
+            ..Default::default()
+        };
+        let sp = ScreenProfile {
+            max_size: 1080,
+            width: 1080,
+            height: 2400,
+            fps: 60,
+            codec: "h265".into(),
+            encoder: Some("c2.android.hevc.encoder".into()),
+            bitrate_mbps: 16,
+            notes: vec![],
+        };
+
+        let mut args1 = Vec::new();
+        append_screen_args(&mut args1, &opts, &sp, (1, 25), false);
+        assert!(args1.contains(&"--bit-rate=16M".to_string()));
+        assert!(args1.contains(&"--rotation=1".to_string()));
+        assert!(!args1.contains(&"--no-audio".to_string()));
+        assert!(!args1.iter().any(|a| a.starts_with("--video-")));
+
+        let mut args24 = Vec::new();
+        append_screen_args(&mut args24, &opts, &sp, (2, 4), false);
+        assert!(args24.contains(&"--no-audio".to_string()));
+        assert!(args24.contains(&"--display-orientation=90".to_string()));
+        assert!(args24.contains(&"--video-bit-rate=16M".to_string()));
+        assert!(!args24.iter().any(|a| a.starts_with("--video-buffer")));
+
+        let mut args31 = Vec::new();
+        append_screen_args(&mut args31, &opts, &sp, (3, 1), false);
+        assert!(args31.contains(&"--orientation".to_string()));
+        assert!(args31.contains(&"--video-codec=h265".to_string()));
+    }
 }

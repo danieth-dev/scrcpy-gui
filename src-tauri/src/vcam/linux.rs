@@ -18,7 +18,7 @@ use tokio::sync::{watch, Mutex, Notify};
 
 use crate::health::HealthMonitor;
 use crate::profile::{self, wait_for_device, ProfileRequest, ResolvedProfile, Target};
-use crate::tools::{find_adb, find_scrcpy};
+use crate::tools::{find_adb, find_scrcpy, sanitize_host_cmd, sanitize_host_std_cmd};
 
 use super::{build_v4l2_scrcpy_args, pick_preferred_loopback, VcamStatus};
 
@@ -142,6 +142,9 @@ fn should_retry_vcam_compatible(err: &str) -> bool {
         || low.contains("encoder")
         || low.contains("configure")
         || low.contains("mediacodec")
+        || low.contains("unrecognized option")
+        || low.contains("unknown option")
+        || low.contains("invalid option")
 }
 
 fn schedule_reconnect(
@@ -360,6 +363,18 @@ impl VcamManager {
     ) -> Result<StartBundle, (String, Option<Box<ResolvedProfile>>)> {
         let scrcpy_path = find_scrcpy()
             .ok_or_else(|| ("scrcpy no encontrado en el sistema (instálalo o añádelo al PATH)".to_string(), None))?;
+        let scrcpy_ver_str = profile::scrcpy_version(&scrcpy_path)
+            .await
+            .unwrap_or_else(|_| "3.0".to_string());
+        let scrcpy_ver = profile::parse_scrcpy_semver(&scrcpy_ver_str);
+        if scrcpy_ver < (2, 2) {
+            return Err((
+                format!(
+                    "Tu scrcpy instalado es v{scrcpy_ver_str} y no soporta cámara virtual (requiere scrcpy 2.2+). Actualiza scrcpy."
+                ),
+                None,
+            ));
+        }
         let (v4l2_dev, _label) = tokio::task::spawn_blocking(find_v4l2_loopback_device)
             .await
             .ok()
@@ -378,13 +393,17 @@ impl VcamManager {
             return Err(("Inicio cancelado".into(), None));
         }
 
-        let args = build_v4l2_scrcpy_args(serial, &v4l2_dev, &prof, compatible);
+        let args = build_v4l2_scrcpy_args(serial, &v4l2_dev, &prof, scrcpy_ver, compatible);
         let mut cmd = Command::new(&scrcpy_path);
+        sanitize_host_cmd(&mut cmd);
         if let Some(parent) = scrcpy_path.parent()
             && parent.join("scrcpy-server").is_file()
         {
             cmd.current_dir(parent);
             cmd.env("SCRCPY_SERVER_PATH", parent.join("scrcpy-server"));
+        }
+        if let Some(adb_path) = find_adb() {
+            cmd.env("ADB", adb_path);
         }
         let mut child = cmd
             .args(&args)
@@ -698,8 +717,9 @@ impl VcamManager {
         let has_module = ["modinfo", "/usr/sbin/modinfo", "/sbin/modinfo"]
             .iter()
             .any(|bin| {
-                std::process::Command::new(bin)
-                    .arg("v4l2loopback")
+                let mut c = std::process::Command::new(bin);
+                sanitize_host_std_cmd(&mut c);
+                c.arg("v4l2loopback")
                     .stdout(Stdio::null())
                     .stderr(Stdio::null())
                     .status()
@@ -715,8 +735,9 @@ impl VcamManager {
             );
         }
 
-        std::process::Command::new("pkexec")
-            .args([
+        let mut pk = std::process::Command::new("pkexec");
+        sanitize_host_std_cmd(&mut pk);
+        pk.args([
                 "modprobe",
                 "v4l2loopback",
                 "exclusive_caps=1",

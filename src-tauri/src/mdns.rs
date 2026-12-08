@@ -30,6 +30,8 @@ use tokio::sync::Mutex as AsyncMutex;
 
 use crate::adb::{adb_quiet, run_adb};
 use crate::tools::find_adb;
+#[cfg(not(target_os = "windows"))]
+use crate::tools::sanitize_host_cmd;
 
 const QR_TIMEOUT: Duration = Duration::from_secs(180);
 const QR_HINT_AFTER: Duration = Duration::from_secs(20);
@@ -310,7 +312,9 @@ fn native_mdns() -> Option<&'static NativeMdns> {
 /// En Linux consulta `avahi-browse` como respaldo si está instalado en el sistema.
 #[cfg(not(target_os = "windows"))]
 async fn list_avahi_services(service_type: &str) -> Vec<MdnsService> {
-    let fut = tokio::process::Command::new("avahi-browse")
+    let mut cmd = tokio::process::Command::new("avahi-browse");
+    sanitize_host_cmd(&mut cmd);
+    let fut = cmd
         .args(["-p", "-r", "-t", service_type])
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::piped())

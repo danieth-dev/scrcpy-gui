@@ -317,6 +317,124 @@ pub async fn check_updates() -> UpdateCheckResult {
     }
 }
 
+// ── Limpieza de entorno AppImage al lanzar binarios del host (Linux) ──────
+
+/// Filtra de una variable tipo `PATH` (separada por `:`) los segmentos que
+/// pertenecen al punto de montaje temporal de un AppImage (`$APPDIR`).
+#[cfg_attr(target_os = "windows", allow(dead_code))]
+fn filter_appdir_colon_list(value: &str, appdir: &str) -> Option<String> {
+    let prefix = appdir.trim_end_matches('/');
+    if prefix.is_empty() {
+        return Some(value.to_string());
+    }
+    let kept: Vec<&str> = value
+        .split(':')
+        .filter(|seg| {
+            let s = seg.trim();
+            !s.is_empty() && s != prefix && !s.starts_with(&format!("{prefix}/"))
+        })
+        .collect();
+    if kept.is_empty() {
+        None
+    } else {
+        Some(kept.join(":"))
+    }
+}
+
+/// Limpia variables inyectadas por el runtime de AppImage (`LD_LIBRARY_PATH`,
+/// `GTK_PATH`, `QT_PLUGIN_PATH`, `APPDIR`, etc.) antes de lanzar un binario del
+/// sistema anfitrión (`/usr/bin/scrcpy`, `/usr/bin/adb`, `avahi-browse`, etc.)
+/// para evitar choques de librerías entre el AppImage y la distro del usuario.
+#[cfg(not(target_os = "windows"))]
+fn appimage_env_cleanup() -> (Vec<&'static str>, Vec<(&'static str, String)>) {
+    let Ok(appdir) = std::env::var("APPDIR") else {
+        return (Vec::new(), Vec::new());
+    };
+    let prefix = appdir.trim().trim_end_matches('/');
+    if prefix.is_empty() {
+        return (Vec::new(), Vec::new());
+    }
+    let mut remove: Vec<&'static str> = vec!["APPDIR", "APPIMAGE", "OWD"];
+    let mut set: Vec<(&'static str, String)> = Vec::new();
+
+    const COLON_VARS: &[&str] = &[
+        "LD_LIBRARY_PATH",
+        "LD_PRELOAD",
+        "XDG_DATA_DIRS",
+        "GTK_PATH",
+        "QT_PLUGIN_PATH",
+        "QML2_IMPORT_PATH",
+        "GST_PLUGIN_SYSTEM_PATH",
+        "GST_PLUGIN_PATH",
+        "GIO_EXTRA_MODULES",
+        "GI_TYPELIB_PATH",
+        "GDK_PIXBUF_MODULEDIR",
+    ];
+    for &var in COLON_VARS {
+        if let Ok(val) = std::env::var(var)
+            && val.contains(prefix)
+        {
+            match filter_appdir_colon_list(&val, prefix) {
+                Some(clean) => set.push((var, clean)),
+                None => remove.push(var),
+            }
+        }
+    }
+
+    const SINGLE_VARS: &[&str] = &[
+        "GDK_PIXBUF_MODULE_FILE",
+        "GSETTINGS_SCHEMA_DIR",
+        "GTK_EXE_PREFIX",
+        "GTK_DATA_PREFIX",
+        "FONTCONFIG_FILE",
+        "SDL_DYNAMIC_API",
+    ];
+    for &var in SINGLE_VARS {
+        if let Ok(val) = std::env::var(var)
+            && (val == prefix || val.starts_with(&format!("{prefix}/")))
+        {
+            remove.push(var);
+        }
+    }
+
+    (remove, set)
+}
+
+#[cfg(not(target_os = "windows"))]
+pub fn sanitize_host_cmd(cmd: &mut tokio::process::Command) -> &mut tokio::process::Command {
+    let (remove, set) = appimage_env_cleanup();
+    for k in remove {
+        cmd.env_remove(k);
+    }
+    for (k, v) in set {
+        cmd.env(k, v);
+    }
+    cmd
+}
+
+#[cfg(target_os = "windows")]
+pub fn sanitize_host_cmd(cmd: &mut tokio::process::Command) -> &mut tokio::process::Command {
+    cmd
+}
+
+#[cfg(not(target_os = "windows"))]
+pub fn sanitize_host_std_cmd(cmd: &mut std::process::Command) -> &mut std::process::Command {
+    let (remove, set) = appimage_env_cleanup();
+    for k in remove {
+        cmd.env_remove(k);
+    }
+    for (k, v) in set {
+        cmd.env(k, v);
+    }
+    cmd
+}
+
+#[cfg(target_os = "windows")]
+#[allow(dead_code)]
+pub fn sanitize_host_std_cmd(cmd: &mut std::process::Command) -> &mut std::process::Command {
+    cmd
+}
+
 // ── Inicio automático con el sistema ──────────────────────────────────────
 
 #[cfg_attr(not(target_os = "windows"), allow(dead_code))]
@@ -487,6 +605,22 @@ mod tests {
         assert!(entry.contains("[Desktop Entry]"));
         assert!(entry.contains("Exec=\"/opt/scrcpy GUI/scrcpy-gui.AppImage\" --autostart"));
         assert!(entry.contains("X-GNOME-Autostart-enabled=true"));
+    }
+
+    #[test]
+    fn filters_appdir_segments_from_ld_library_path() {
+        let appdir = "/tmp/.mount_scrcpyAbCd";
+        assert_eq!(
+            filter_appdir_colon_list(
+                "/tmp/.mount_scrcpyAbCd/usr/lib:/usr/local/lib:/tmp/.mount_scrcpyAbCd/usr/lib/x86_64-linux-gnu",
+                appdir
+            ),
+            Some("/usr/local/lib".to_string())
+        );
+        assert_eq!(
+            filter_appdir_colon_list("/tmp/.mount_scrcpyAbCd/usr/lib", appdir),
+            None
+        );
     }
 }
 
