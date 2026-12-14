@@ -53,6 +53,9 @@ pub struct ScrcpyOptions {
     /// Mantener la ventana siempre encima de otras ventanas (`--always-on-top`).
     #[serde(rename = "alwaysOnTop", default)]
     pub always_on_top: Option<bool>,
+    /// Ruta de grabación MP4 (`--record=<ruta>`).
+    #[serde(rename = "recordPath", default)]
+    pub record_path: Option<String>,
     /// Nivel de protección térmica (lo fija el backend, no la UI).
     #[serde(default, skip_deserializing)]
     pub throttle: Option<u8>,
@@ -121,6 +124,7 @@ impl ScrcpyOptions {
         o.screen_res = new.screen_res;
         o.screen_fps = new.screen_fps;
         o.quality = new.quality.clone();
+        o.always_on_top = new.always_on_top;
         o
     }
 
@@ -132,6 +136,7 @@ impl ScrcpyOptions {
             || self.no_audio != other.no_audio
             || self.stay_awake != other.stay_awake
             || self.screen_off != other.screen_off
+            || self.always_on_top.unwrap_or(false) != other.always_on_top.unwrap_or(false)
     }
 }
 
@@ -178,6 +183,8 @@ pub struct StoppedEvent {
     pub code: Option<i32>,
     #[serde(rename = "earlyFail")]
     pub early_fail: bool,
+    #[serde(rename = "recordedPath", skip_serializing_if = "Option::is_none")]
+    pub recorded_path: Option<String>,
 }
 
 /// Mantiene el log en ≤16 KB sin cortar un carácter UTF-8 por la mitad
@@ -298,24 +305,51 @@ impl ScrcpyManager {
         self.sessions.lock().await.get(serial).map(|s| s.options.clone())
     }
 
+    /// Ruta de grabación activa para este teléfono, si está grabando.
+    pub async fn recording_path(&self, serial: &str) -> Option<String> {
+        self.sessions
+            .lock()
+            .await
+            .get(serial)
+            .and_then(|s| s.options.record_path.clone())
+    }
+
+    async fn terminate_session(mut session: SessionControl) {
+        if session.options.record_path.is_some()
+            && let Some(pid) = session.child.id()
+        {
+            // Al grabar MP4, cerrar limpiamente para que scrcpy escriba el átomo moov.
+            let signaled = graceful_signal_scrcpy(pid).await;
+            if signaled {
+                let waited = tokio::time::timeout(Duration::from_secs(3), session.child.wait()).await;
+                if waited.is_ok() {
+                    return;
+                }
+            }
+        }
+        let _ = session.child.kill().await;
+    }
+
     pub async fn stop(&self, serial: &str) {
         self.reconnecting.lock().await.remove(serial);
-        {
+        let removed = {
             let mut lock = self.sessions.lock().await;
-            if let Some(mut session) = lock.remove(serial) {
-                let _ = session.child.kill().await;
-            }
+            lock.remove(serial)
+        };
+        if let Some(session) = removed {
+            Self::terminate_session(session).await;
         }
         self.sync_active().await;
     }
 
     pub async fn stop_all(&self) {
         self.reconnecting.lock().await.clear();
-        {
+        let drained: Vec<SessionControl> = {
             let mut lock = self.sessions.lock().await;
-            for (_, mut session) in lock.drain() {
-                let _ = session.child.kill().await;
-            }
+            lock.drain().map(|(_, s)| s).collect()
+        };
+        for session in drained {
+            Self::terminate_session(session).await;
         }
         self.active.store(false, Ordering::SeqCst);
     }
@@ -664,7 +698,9 @@ impl ScrcpyManager {
                                 schedule_reconnect(app_for_monitor, serial_for_monitor, sess.options, log);
                                 return;
                             }
+                            let recorded_path = removed.as_ref().and_then(|s| s.options.record_path.clone());
                             mgr_for_monitor.sync_active().await;
+                            crate::refresh_tray(&app_for_monitor);
                             let early_fail = run_time < Duration::from_millis(2500);
 
                             let looks_err = lower.contains("error")
@@ -690,6 +726,7 @@ impl ScrcpyManager {
                                 error,
                                 code,
                                 early_fail,
+                                recorded_path,
                             });
                             return;
                         }
@@ -792,6 +829,7 @@ async fn reconnect_task(app: AppHandle, serial: String, options: ScrcpyOptions, 
             error: Some(format!("Se perdió la conexión y no se pudo recuperar: {last}")),
             code: None,
             early_fail: false,
+            recorded_path: options.record_path,
         },
     );
 }
@@ -826,7 +864,10 @@ mod win_rect {
         fn IsIconic(hwnd: Hwnd) -> i32;
         fn GetClientRect(hwnd: Hwnd, rect: *mut Rect) -> i32;
         fn ClientToScreen(hwnd: Hwnd, point: *mut Point) -> i32;
+        fn PostMessageW(hwnd: Hwnd, msg: u32, w_param: usize, l_param: isize) -> i32;
     }
+
+    const WM_CLOSE: u32 = 0x0010;
 
     struct FindWindow {
         pid: u32,
@@ -870,6 +911,18 @@ mod win_rect {
             Some((p.x, p.y, w as u32, h as u32))
         }
     }
+
+    /// Envía `WM_CLOSE` a la ventana SDL de `scrcpy` para que finalice grabaciones MP4 limpiamente.
+    pub fn close_window(pid: u32) -> bool {
+        unsafe {
+            let mut ctx = FindWindow { pid, found: std::ptr::null_mut() };
+            EnumWindows(enum_cb, &mut ctx as *mut FindWindow as isize);
+            if ctx.found.is_null() {
+                return false;
+            }
+            PostMessageW(ctx.found, WM_CLOSE, 0, 0) != 0
+        }
+    }
 }
 
 #[cfg(target_os = "windows")]
@@ -878,6 +931,27 @@ use win_rect::window_rect;
 #[cfg(not(target_os = "windows"))]
 fn window_rect(_pid: u32) -> Option<(i32, i32, u32, u32)> {
     None
+}
+
+async fn graceful_signal_scrcpy(pid: u32) -> bool {
+    #[cfg(target_os = "windows")]
+    {
+        tokio::task::spawn_blocking(move || win_rect::close_window(pid))
+            .await
+            .unwrap_or(false)
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        let mut cmd = Command::new("kill");
+        sanitize_host_cmd(&mut cmd);
+        cmd.args(["-INT", &pid.to_string()])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+            .await
+            .is_ok_and(|s| s.success())
+    }
 }
 
 /// Añade los argumentos de «Ver pantalla» compatibles con la versión real de `scrcpy`
@@ -894,6 +968,14 @@ fn append_screen_args(
     }
     if options.screen_off.unwrap_or(false) {
         args.push("--turn-screen-off".to_string());
+    }
+    if options.always_on_top.unwrap_or(false) {
+        args.push("--always-on-top".to_string());
+    }
+    if let Some(ref rec) = options.record_path
+        && !rec.is_empty()
+    {
+        args.push(format!("--record={rec}"));
     }
     if sp.max_size > 0 {
         args.push(format!("--max-size={}", sp.max_size));
@@ -948,6 +1030,8 @@ mod tests {
             no_audio: Some(true),
             stay_awake: Some(true),
             screen_off: Some(false),
+            always_on_top: Some(true),
+            record_path: Some("C:/Videos/test.mp4".into()),
             orientation: Some("90".into()),
             ..Default::default()
         };
@@ -966,6 +1050,8 @@ mod tests {
         append_screen_args(&mut args1, &opts, &sp, (1, 25), false);
         assert!(args1.contains(&"--bit-rate=16M".to_string()));
         assert!(args1.contains(&"--rotation=1".to_string()));
+        assert!(args1.contains(&"--always-on-top".to_string()));
+        assert!(args1.contains(&"--record=C:/Videos/test.mp4".to_string()));
         assert!(!args1.contains(&"--no-audio".to_string()));
         assert!(!args1.iter().any(|a| a.starts_with("--video-")));
 

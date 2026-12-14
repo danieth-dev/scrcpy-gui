@@ -39,6 +39,10 @@
     <symbol id="i-flash" viewBox="0 0 24 24"><path d="M13 2L4 14h7l-1 8 9-12h-7l1-8z"/></symbol>
     <symbol id="i-rotate" viewBox="0 0 24 24"><rect x="4" y="7" width="16" height="10" rx="2"/><path d="M9 3h6M12 3v4"/></symbol>
     <symbol id="i-switch-cam" viewBox="0 0 24 24"><path d="M20 7h-3l-1.5-2h-7L7 7H4v11h16V7z"/><path d="M9 12a3 3 0 0 1 5.2-2M15 13a3 3 0 0 1-5.2 2"/></symbol>
+    <symbol id="i-record" viewBox="0 0 24 24"><circle cx="12" cy="12" r="7"/></symbol>
+    <symbol id="i-upload" viewBox="0 0 24 24"><path d="M12 16V4M7 9l5-5 5 5M4 17v2a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2v-2"/></symbol>
+    <symbol id="i-keyboard" viewBox="0 0 24 24"><rect x="2.5" y="6" width="19" height="12" rx="2"/><path d="M6 10h.01M10 10h.01M14 10h.01M18 10h.01M7 14h10"/></symbol>
+    <symbol id="i-screenshot" viewBox="0 0 24 24"><path d="M4 8V5a1 1 0 0 1 1-1h3M16 4h3a1 1 0 0 1 1 1v3M20 16v3a1 1 0 0 1-1 1h-3M8 20H5a1 1 0 0 1-1-1v-3"/><circle cx="12" cy="12" r="3"/></symbol>
 
   </svg>
 
@@ -327,9 +331,20 @@
             <div class="panel">
               <h3>Comportamiento</h3>
               <div class="row">
-                <span class="lbl">Sin sonido del teléfono</span>
+                <span class="lbl">Audio del teléfono
+                  <small class="row-hint">Reproduce el sonido del Android en el PC al usar «Pantalla» (Android 11+).</small>
+                </span>
                 <label class="switch">
-                  <input type="checkbox" id="noAudio" checked aria-label="Sin sonido">
+                  <input type="checkbox" id="audioEnabled" checked aria-label="Audio del teléfono">
+                  <i></i>
+                </label>
+              </div>
+              <div class="row">
+                <span class="lbl">Ventana siempre encima
+                  <small class="row-hint">Mantiene la ventana de pantalla o cámara flotando sobre otras apps.</small>
+                </span>
+                <label class="switch">
+                  <input type="checkbox" id="alwaysOnTop" aria-label="Ventana siempre encima">
                   <i></i>
                 </label>
               </div>
@@ -436,6 +451,12 @@
       <button type="button" class="btn" id="modalVirtualCamera">
         <svg class="ico"><use href="#i-vcam"/></svg><span id="modalVirtualCameraLabel">Cámara virtual</span>
       </button>
+      <button type="button" class="btn" id="modalScreenshot">
+        <svg class="ico"><use href="#i-screenshot"/></svg><span>Tomar captura (PNG)</span>
+      </button>
+      <button type="button" class="btn" id="modalSendFile">
+        <svg class="ico"><use href="#i-upload"/></svg><span>Enviar archivo o instalar APK</span>
+      </button>
       <button type="button" class="btn" id="modalEnableWifi" hidden>
         <svg class="ico"><use href="#i-wifi"/></svg><span>Pasar a Wi-Fi (sin cable)</span>
       </button>
@@ -452,6 +473,26 @@
       <button type="button" class="btn btn-icon btn-ghost" id="wifiModalClose" aria-label="Cerrar"><svg class="ico"><use href="#i-x"/></svg></button>
     </div>
     <div class="stack" id="wifiModalBody"></div>
+  </dialog>
+
+  <!-- Modal: Atajos rápidos de pantalla -->
+  <dialog class="modal" id="shortcutsModal" closedby="any" aria-labelledby="shortcutsTitle">
+    <div class="modal-head">
+      <h2 id="shortcutsTitle">Atajos en «Ver pantalla»</h2>
+      <button type="button" class="btn btn-icon btn-ghost" id="shortcutsClose" aria-label="Cerrar"><svg class="ico"><use href="#i-x"/></svg></button>
+    </div>
+    <p class="desc" style="margin-bottom:var(--s3)">Úsalos con la ventana de tu teléfono enfocada:</p>
+    <div class="shortcuts-list">
+      <div class="shortcut-row"><span>Pantalla completa</span><kbd>Alt + F</kbd></div>
+      <div class="shortcut-row"><span>Botón Inicio (Home)</span><kbd>Alt + H</kbd></div>
+      <div class="shortcut-row"><span>Botón Atrás (o clic derecho)</span><kbd>Alt + B</kbd></div>
+      <div class="shortcut-row"><span>Apps recientes</span><kbd>Alt + S</kbd></div>
+      <div class="shortcut-row"><span>Apagar / encender pantalla del móvil</span><kbd>Alt + O / Alt + Shift + O</kbd></div>
+      <div class="shortcut-row"><span>Subir / bajar volumen</span><kbd>Alt + ↑ / ↓</kbd></div>
+      <div class="shortcut-row"><span>Abrir notificaciones</span><kbd>Alt + N</kbd></div>
+      <div class="shortcut-row"><span>Rotar pantalla</span><kbd>Alt + R</kbd></div>
+      <div class="shortcut-row"><span>Enviar archivo o instalar APK</span><kbd>Arrastrar y soltar</kbd></div>
+    </div>
   </dialog>
 
   <!-- Diálogo de Confirmación -->

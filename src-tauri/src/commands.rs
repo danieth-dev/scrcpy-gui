@@ -3,6 +3,7 @@ use tauri::{AppHandle, Emitter, State, Window};
 
 use crate::adb::{self, DevicesResult, SimpleResult};
 use crate::mdns::{QrPairingManager, QrStartResult};
+use crate::media::{self, MediaFileResult, SendFileResult};
 use crate::scrcpy::{LaunchResult, ScrcpyManager, ScrcpyOptions};
 use crate::tools::{self, AppInfo, ToolsStatus, UpdateCheckResult};
 use crate::health::{self, HealthMonitor};
@@ -170,6 +171,106 @@ pub async fn scrcpy_stop(
     scrcpy.stop(&serial).await;
     crate::refresh_tray(&app);
     Ok(serde_json::json!({ "ok": true }))
+}
+
+#[tauri::command]
+pub async fn take_screenshot(serial: String) -> MediaFileResult {
+    media::take_android_screenshot(&serial).await
+}
+
+#[tauri::command]
+pub async fn scrcpy_start_recording(
+    app: AppHandle,
+    scrcpy: State<'_, ScrcpyManager>,
+    monitor: State<'_, HealthMonitor>,
+    serial: String,
+    options: Option<ScrcpyOptions>,
+) -> Result<serde_json::Value, String> {
+    if !crate::adb::is_valid_serial(&serial) {
+        return Ok(serde_json::json!({ "ok": false, "error": "Serial no válido" }));
+    }
+    let (path, folder, filename) = match media::next_recording_path() {
+        Ok(v) => v,
+        Err(e) => return Ok(serde_json::json!({ "ok": false, "error": e })),
+    };
+    let path_str = path.to_string_lossy().to_string();
+    let mut opts = if let Some(cur) = scrcpy.session_options(&serial).await {
+        cur
+    } else {
+        options.unwrap_or_default()
+    };
+    opts.camera_only = Some(false);
+    opts.record_path = Some(path_str.clone());
+    let res = scrcpy.relaunch_with(app.clone(), serial.clone(), opts).await;
+    if res.ok {
+        crate::refresh_tray(&app);
+        monitor.ensure(serial, 0, app).await;
+        Ok(serde_json::json!({
+            "ok": true,
+            "pid": res.pid,
+            "path": path_str,
+            "folder": folder.to_string_lossy(),
+            "filename": filename,
+            "screenProfile": res.screen_profile,
+        }))
+    } else {
+        Ok(serde_json::json!({ "ok": false, "error": res.error.unwrap_or_else(|| "No se pudo iniciar la grabación".into()) }))
+    }
+}
+
+#[tauri::command]
+pub async fn scrcpy_stop_recording(
+    app: AppHandle,
+    scrcpy: State<'_, ScrcpyManager>,
+    serial: String,
+) -> Result<serde_json::Value, String> {
+    let Some(old) = scrcpy.session_options(&serial).await else {
+        return Ok(serde_json::json!({ "ok": false, "error": "No hay grabación activa" }));
+    };
+    let Some(saved_path) = old.record_path.clone() else {
+        return Ok(serde_json::json!({ "ok": false, "error": "Esta sesión no está grabando" }));
+    };
+    let folder = std::path::Path::new(&saved_path)
+        .parent()
+        .map(|p| p.to_string_lossy().to_string());
+    let filename = std::path::Path::new(&saved_path)
+        .file_name()
+        .map(|p| p.to_string_lossy().to_string());
+
+    let mut clean_opts = old;
+    clean_opts.record_path = None;
+    let res = scrcpy.relaunch_with(app.clone(), serial, clean_opts).await;
+    crate::refresh_tray(&app);
+    Ok(serde_json::json!({
+        "ok": true,
+        "path": saved_path,
+        "folder": folder,
+        "filename": filename,
+        "restarted": res.ok,
+        "pid": res.pid,
+    }))
+}
+
+#[tauri::command]
+pub async fn pick_file_for_device() -> Result<serde_json::Value, String> {
+    match media::pick_file_dialog().await {
+        Ok(Some(path)) => Ok(serde_json::json!({ "ok": true, "path": path })),
+        Ok(None) => Ok(serde_json::json!({ "ok": true, "cancelled": true })),
+        Err(e) => Ok(serde_json::json!({ "ok": false, "error": e })),
+    }
+}
+
+#[tauri::command]
+pub async fn adb_send_file(serial: String, path: String) -> SendFileResult {
+    media::send_file_to_device(&serial, &path).await
+}
+
+#[tauri::command]
+pub async fn open_path(path: String) -> Result<serde_json::Value, String> {
+    match media::open_local_path(&path) {
+        Ok(_) => Ok(serde_json::json!({ "ok": true })),
+        Err(e) => Ok(serde_json::json!({ "ok": false, "error": e })),
+    }
 }
 
 #[tauri::command]

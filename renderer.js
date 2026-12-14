@@ -101,7 +101,8 @@
   const rotRadios = $$('input[name="rot"]');
   const chkCameraMirror = $('cameraMirror');
   const chkTorch = $('cameraTorch');
-  const chkNoAudio = $('noAudio');
+  const chkAudioEnabled = $('audioEnabled');
+  const chkAlwaysOnTop = $('alwaysOnTop');
   const chkStayAwake = $('stayAwake');
   const chkScreenOff = $('screenOff');
   const chkProtection = $('deviceProtection');
@@ -122,8 +123,12 @@
   const modalCameraLabel = $('modalCameraLabel');
   const modalVirtualCamera = $('modalVirtualCamera');
   const modalVirtualCameraLabel = $('modalVirtualCameraLabel');
+  const modalScreenshot = $('modalScreenshot');
+  const modalSendFile = $('modalSendFile');
   const modalEnableWifi = $('modalEnableWifi');
   const modalDisconnect = $('modalDisconnect');
+  const shortcutsModal = $('shortcutsModal');
+  const shortcutsClose = $('shortcutsClose');
   const confirmDialog = $('confirmDialog');
   const confirmTitle = $('confirmTitle');
   const confirmMessage = $('confirmMessage');
@@ -145,7 +150,9 @@
       screenFps: 60,       // pantalla
       bitrate: 20,
       codec: 'h264',
-      noAudio: true,
+      audioEnabled: true,
+      noAudio: false,
+      alwaysOnTop: false,
       stayAwake: true,
       screenOff: true,
       cameraFacing: 'front',
@@ -171,6 +178,14 @@
         merged.preset = null;
         merged.screenRes = 1080;
         merged.screenFps = parsed.maxFps || 60;
+      }
+      if (!('audioEnabled' in parsed)) {
+        // v2.2+: el audio en «Ver pantalla» viene activado por defecto (interruptor en positivo).
+        merged.audioEnabled = true;
+        merged.noAudio = false;
+      } else {
+        merged.audioEnabled = !!parsed.audioEnabled;
+        merged.noAudio = !merged.audioEnabled;
       }
       if (!['0', 'vertical'].includes(String(merged.orientation))) {
         merged.orientation = '0';
@@ -228,18 +243,32 @@
   }
 
   // ── 4. Notificaciones Toast ───────────────────────────────────────
-  function showToast(message, type = 'info') {
+  function showToast(message, type = 'info', opts = {}) {
     if (!toastContainer) return;
     const toast = document.createElement('div');
     toast.className = `toast ${type}`;
-    toast.textContent = message;
+    const span = document.createElement('span');
+    span.textContent = message;
+    toast.appendChild(span);
+    if (opts && opts.actionLabel && typeof opts.onAction === 'function') {
+      const btn = document.createElement('button');
+      btn.type = 'button';
+      btn.className = 'toast-action';
+      btn.textContent = opts.actionLabel;
+      btn.addEventListener('click', () => {
+        opts.onAction();
+        toast.remove();
+      });
+      toast.appendChild(btn);
+    }
     toastContainer.appendChild(toast);
+    const ms = opts?.duration || (opts?.actionLabel ? 6500 : 3500);
     setTimeout(() => {
       toast.style.transition = 'opacity .3s, transform .3s';
       toast.style.opacity = '0';
       toast.style.transform = 'translateY(10px)';
       setTimeout(() => toast.remove(), 300);
-    }, 3500);
+    }, ms);
   }
 
   function summarizeScrcpyError(raw) {
@@ -398,7 +427,7 @@
       const rec = !!(state.reconnecting || {})[dev.serial];
       return [
         dev.serial, dev.state || 'device', dev.brand, dev.model, dev.isWifi ? 1 : 0, dev.androidVersion, dev.batteryLevel,
-        s ? `S:${s.mode}:${s.resolution}:${s.fps}` : '',
+        s ? `S:${s.mode}:${s.resolution}:${s.fps}:${s.recording ? 1 : 0}:${state.settings.alwaysOnTop ? 1 : 0}` : '',
         vcam
           ? `V:${state.vcam.showWindow ? 'W' : 'H'}:${state.vcam.paused ? 'P' : 'L'}:${state.vcam.alwaysOnTop ? 'T' : ''}:${state.vcam.consumerActive ? 'C' : ''}:${state.vcam.resolution || ''}:${state.settings.cameraFacing}:${state.settings.orientation}:${state.settings.cameraMirror ? 1 : 0}:${state.settings.cameraTorch ? 1 : 0}:${Number(state.settings.cameraZoom || 1).toFixed(1)}`
           : (state.vcam.isDriverInstalled ? 'D1' : 'D0'),
@@ -579,6 +608,35 @@
         </div>
       ` : '';
 
+      const isScreenRunning = isRunning && !isCamFallbackRunning;
+      const isRecording = !!(isScreenRunning && session.recording);
+      const screenQuickBarHtml = isScreenRunning ? `
+        <div class="vcam-bar screen-bar" aria-label="Herramientas de pantalla">
+          <div class="vcam-ctrls">
+            <button type="button" class="vcam-ctrl" data-sc="screenshot" title="Guardar captura de pantalla PNG en Imágenes">
+              <svg class="ico"><use href="#i-screenshot"/></svg>Captura
+            </button>
+            <button type="button" class="vcam-ctrl ${isRecording ? 'is-rec' : ''}" data-sc="record" title="${isRecording ? 'Detener y guardar vídeo MP4' : 'Grabar pantalla en vídeo MP4'}">
+              <svg class="ico"><use href="#i-record"/></svg>${isRecording ? 'Parar grab.' : 'Grabar'}
+            </button>
+            <button type="button" class="vcam-ctrl ${state.settings.alwaysOnTop ? 'is-on' : ''}" data-sc="topmost" title="Mantener la ventana del teléfono siempre encima">
+              <svg class="ico"><use href="#i-pin"/></svg>Fijar
+            </button>
+            <button type="button" class="vcam-ctrl" data-sc="sendfile" title="Enviar archivo a Descargas o instalar un APK">
+              <svg class="ico"><use href="#i-upload"/></svg>Enviar / APK
+            </button>
+            <button type="button" class="vcam-ctrl" data-sc="shortcuts" title="Ver atajos de teclado de scrcpy">
+              <svg class="ico"><use href="#i-keyboard"/></svg>Atajos
+            </button>
+          </div>
+          <div class="vcam-bar-tip">
+            ${isRecording
+              ? '<b>Grabando MP4…</b> Pulsa «Parar grab.» o cierra la ventana para guardar el vídeo.'
+              : 'Arrastra cualquier archivo o <b>.apk</b> a la ventana del teléfono para enviarlo o instalarlo.'}
+          </div>
+        </div>
+      ` : '';
+
       card.innerHTML = `
         <div class="device-top">
           <div class="thumb"><svg class="ico"><use href="#i-phone"/></svg></div>
@@ -601,6 +659,7 @@
             <span class="batt-bar" aria-hidden="true">${renderBattBar(dev.batteryLevel)}</span>
             ${escHtml(dev.batteryLevel)}%
           </span>` : ''}
+          ${isRecording ? `<span class="chip temp hot">Grabando MP4</span>` : ''}
           ${vcamChipHtml}
           ${renderHealthChip(dev.serial)}
           ${(state.reconnecting || {})[dev.serial] ? `<span class="chip temp warm reconn">Reconectando…</span>` : ''}
@@ -613,6 +672,7 @@
             <span class="session-timer" data-timer-kind="${timerKind}">${formatDuration(timerStart)}</span>
           </span>
         </div>
+        ${screenQuickBarHtml}
         ${vcamQuickBarHtml}
         <div class="actions">
           <button class="btn btn-primary go">
@@ -648,6 +708,14 @@
       const toWifiBtn = card.querySelector('.btn-to-wifi');
       if (toWifiBtn) toWifiBtn.addEventListener('click', () => enableWifiForDevice(dev, toWifiBtn));
       card.querySelector('.btn-more').addEventListener('click', () => openDeviceModal(dev));
+
+      // Eventos de la barra rápida de pantalla en vivo
+      const screenBar = card.querySelector('.screen-bar');
+      if (screenBar) {
+        screenBar.querySelectorAll('.vcam-ctrl').forEach((btn) => {
+          btn.addEventListener('click', () => handleScreenTool(dev.serial, btn.dataset.sc));
+        });
+      }
 
       // Eventos de la barra rápida de webcam en vivo
       const vcamBar = card.querySelector('.vcam-bar');
@@ -766,7 +834,8 @@
       maxSize: s.maxSize ?? 1080, // 0 = Original (no usar ||)
       cameraZoom: s.cameraZoom || 1,
       cameraTorch: !!s.cameraTorch,
-      noAudio: isCamera ? true : !!s.noAudio,
+      noAudio: isCamera ? true : s.audioEnabled === false,
+      alwaysOnTop: !!s.alwaysOnTop,
       stayAwake: !!s.stayAwake,
       screenOff: !!s.screenOff,
       bitrate: s.bitrate || 8,
@@ -813,6 +882,111 @@
     } else {
       console.warn('[scrcpy launch error]', res.error);
       showToast(summarizeScrcpyError(res.error), 'error');
+    }
+  }
+
+  async function takeScreenshotForDevice(serial) {
+    if (!window.api.takeScreenshot) return;
+    showToast('Tomando captura…', 'info');
+    const res = await window.api.takeScreenshot(serial);
+    if (res && res.ok) {
+      showToast(`Captura guardada: ${res.filename || 'captura.png'}`, 'success', {
+        actionLabel: 'Abrir carpeta',
+        onAction: () => res.folder && window.api.openPath(res.folder),
+      });
+    } else {
+      showToast(res?.error || 'No se pudo tomar la captura', 'error');
+    }
+  }
+
+  async function toggleRecordingForDevice(serial) {
+    const sess = state.sessions[serial];
+    if (sess && sess.recording) {
+      showToast('Finalizando grabación MP4…', 'info');
+      const res = await window.api.stopRecording(serial);
+      if (state.sessions[serial]) {
+        state.sessions[serial].recording = false;
+        if (res && res.pid) state.sessions[serial].pid = res.pid;
+      }
+      renderDeviceCards();
+      if (res && res.ok) {
+        showToast(`Grabación guardada: ${res.filename || 'vídeo.mp4'}`, 'success', {
+          actionLabel: 'Abrir carpeta',
+          onAction: () => res.folder && window.api.openPath(res.folder),
+        });
+      } else {
+        showToast(res?.error || 'No se pudo detener la grabación', 'error');
+      }
+      return;
+    }
+
+    showToast('Iniciando grabación MP4…', 'info');
+    const res = await window.api.startRecording(serial, getLaunchOptions('mirror'));
+    if (res && res.ok) {
+      const sp = res.screenProfile;
+      if (!state.sessions[serial]) {
+        state.sessions[serial] = {
+          serial,
+          mode: 'mirror',
+          startedAt: Date.now(),
+          resolution: sp && sp.width ? `${sp.width}×${sp.height}` : 'nativa',
+          fps: sp ? sp.fps : (state.settings.screenFps || 60),
+          pid: res.pid,
+          recording: true,
+        };
+      } else {
+        state.sessions[serial].recording = true;
+        if (res.pid) state.sessions[serial].pid = res.pid;
+      }
+      renderDeviceCards();
+      renderSessionsUI();
+      showToast(`Grabando en Vídeos › scrcpy GUI (${res.filename})`, 'info');
+    } else {
+      showToast(res?.error || 'No se pudo iniciar la grabación', 'error');
+    }
+  }
+
+  async function sendFileFlow(serial) {
+    if (!window.api.pickFile || !window.api.sendFile) return;
+    const pick = await window.api.pickFile();
+    if (!pick || pick.cancelled || !pick.path) {
+      if (pick && pick.error) showToast(pick.error, 'warn');
+      return;
+    }
+    const isApk = /\.apk$/i.test(pick.path);
+    showToast(isApk ? 'Instalando APK en el teléfono…' : 'Enviando archivo al teléfono…', 'info');
+    const res = await window.api.sendFile(serial, pick.path);
+    if (res && res.ok) {
+      showToast(
+        res.kind === 'apk'
+          ? `APK instalado correctamente: ${res.filename}`
+          : `Archivo enviado a Descargas: ${res.filename}`,
+        'success'
+      );
+    } else {
+      showToast(res?.error || 'No se pudo enviar el archivo', 'error');
+    }
+  }
+
+  function openShortcutsModal() {
+    if (shortcutsModal && !shortcutsModal.open) shortcutsModal.showModal();
+  }
+
+  async function handleScreenTool(serial, action) {
+    if (action === 'screenshot') {
+      await takeScreenshotForDevice(serial);
+    } else if (action === 'record') {
+      await toggleRecordingForDevice(serial);
+    } else if (action === 'topmost') {
+      const next = !state.settings.alwaysOnTop;
+      state.settings.alwaysOnTop = next;
+      if (chkAlwaysOnTop) chkAlwaysOnTop.checked = next;
+      commitSettingsFromUI();
+      renderDeviceCards();
+    } else if (action === 'sendfile') {
+      await sendFileFlow(serial);
+    } else if (action === 'shortcuts') {
+      openShortcutsModal();
     }
   }
 
@@ -1209,6 +1383,9 @@
 
   function setupModal() {
     if (modalClose) modalClose.addEventListener('click', closeDeviceModal);
+    if (shortcutsClose && shortcutsModal) {
+      shortcutsClose.addEventListener('click', () => shortcutsModal.close());
+    }
     if (confirmClose && confirmDialog) {
       confirmClose.addEventListener('click', () => confirmDialog.close('cancel'));
     }
@@ -1254,6 +1431,26 @@
           const serial = state.selectedDevice.serial;
           closeDeviceModal();
           toggleVirtualCam(serial);
+        }
+      });
+    }
+
+    if (modalScreenshot) {
+      modalScreenshot.addEventListener('click', () => {
+        if (state.selectedDevice) {
+          const serial = state.selectedDevice.serial;
+          closeDeviceModal();
+          takeScreenshotForDevice(serial);
+        }
+      });
+    }
+
+    if (modalSendFile) {
+      modalSendFile.addEventListener('click', () => {
+        if (state.selectedDevice) {
+          const serial = state.selectedDevice.serial;
+          closeDeviceModal();
+          sendFileFlow(serial);
         }
       });
     }
@@ -1537,7 +1734,7 @@
       });
     });
 
-    [chkTorch, chkCameraMirror, chkNoAudio, chkStayAwake, chkScreenOff, chkProtection].forEach((c) => {
+    [chkTorch, chkCameraMirror, chkAudioEnabled, chkAlwaysOnTop, chkStayAwake, chkScreenOff, chkProtection].forEach((c) => {
       if (c) c.addEventListener('change', commitSettingsFromUI);
     });
 
@@ -1677,7 +1874,8 @@
     if (chkCameraMirror) chkCameraMirror.checked = !!s.cameraMirror;
 
     if (chkTorch) chkTorch.checked = !!s.cameraTorch;
-    if (chkNoAudio) chkNoAudio.checked = !!s.noAudio;
+    if (chkAudioEnabled) chkAudioEnabled.checked = s.audioEnabled !== false;
+    if (chkAlwaysOnTop) chkAlwaysOnTop.checked = !!s.alwaysOnTop;
     if (chkStayAwake) chkStayAwake.checked = !!s.stayAwake;
     if (chkScreenOff) chkScreenOff.checked = !!s.screenOff;
     if (chkProtection) chkProtection.checked = s.deviceProtection !== false;
@@ -1706,7 +1904,9 @@
       orientation: getRadioVal(rotRadios, '0'),
       cameraMirror: chkCameraMirror ? chkCameraMirror.checked : false,
       cameraTorch: chkTorch ? chkTorch.checked : false,
-      noAudio: chkNoAudio ? chkNoAudio.checked : true,
+      audioEnabled: chkAudioEnabled ? chkAudioEnabled.checked : true,
+      noAudio: chkAudioEnabled ? !chkAudioEnabled.checked : false,
+      alwaysOnTop: chkAlwaysOnTop ? chkAlwaysOnTop.checked : false,
       stayAwake: chkStayAwake ? chkStayAwake.checked : true,
       screenOff: chkScreenOff ? chkScreenOff.checked : true,
       deviceProtection: chkProtection ? chkProtection.checked : true,
@@ -1732,7 +1932,8 @@
       maxSize: s.maxSize ?? 1080,
       cameraZoom: s.cameraZoom || 1,
       cameraTorch: !!s.cameraTorch,
-      noAudio: !!s.noAudio,
+      noAudio: s.audioEnabled === false,
+      alwaysOnTop: !!s.alwaysOnTop,
       stayAwake: !!s.stayAwake,
       screenOff: !!s.screenOff,
       bitrate: s.bitrate || 8,
@@ -2348,6 +2549,12 @@
         if (data.error) {
           console.warn('[scrcpy stopped]', data.error);
           showToast(summarizeScrcpyError(data.error), 'warn');
+        } else if (data.recordedPath) {
+          const folder = data.recordedPath.replace(/[\\/][^\\/]+$/, '');
+          showToast('Grabación MP4 guardada', 'success', {
+            actionLabel: 'Abrir carpeta',
+            onAction: () => folder && window.api.openPath(folder),
+          });
         } else {
           showToast(`Sesión de ${serial} cerrada`, 'info');
         }

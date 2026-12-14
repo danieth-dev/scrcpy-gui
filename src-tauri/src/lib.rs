@@ -4,6 +4,7 @@ pub mod commands;
 pub mod decoder;
 pub mod health;
 pub mod mdns;
+pub mod media;
 pub mod profile;
 pub mod scrcpy;
 pub mod tools;
@@ -262,6 +263,12 @@ pub fn run() {
             set_autostart,
             scrcpy_launch,
             scrcpy_stop,
+            scrcpy_start_recording,
+            scrcpy_stop_recording,
+            take_screenshot,
+            pick_file_for_device,
+            adb_send_file,
+            open_path,
             scrcpy_get_sessions,
             vcam_get_status,
             vcam_start,

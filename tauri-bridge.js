@@ -82,9 +82,15 @@
     onWifiQrStatus: (cb)       => listenEvent('wifi:qr-status', cb),
 
     // ── scrcpy Core ────────────────────────────────────────────────
-    launchScrcpy: (serial, options) => invoke('scrcpy_launch', { serial, options }),
-    stopScrcpy:   (serial) => invoke('scrcpy_stop', { serial }),
-    getSessions:  () => invoke('scrcpy_get_sessions'),
+    launchScrcpy:   (serial, options) => invoke('scrcpy_launch', { serial, options }),
+    stopScrcpy:     (serial)          => invoke('scrcpy_stop', { serial }),
+    startRecording: (serial, options) => invoke('scrcpy_start_recording', { serial, options }),
+    stopRecording:  (serial)          => invoke('scrcpy_stop_recording', { serial }),
+    takeScreenshot: (serial)          => invoke('take_screenshot', { serial }),
+    pickFile:       ()                => invoke('pick_file_for_device'),
+    sendFile:       (serial, path)    => invoke('adb_send_file', { serial, path }),
+    openPath:       (path)            => invoke('open_path', { path }),
+    getSessions:    ()                => invoke('scrcpy_get_sessions'),
 
     onScrcpyStopped: (cb) => listenEvent('scrcpy:stopped', cb),
     onScrcpyTexture: (cb) => listenEvent('scrcpy:texture', cb),
