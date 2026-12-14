@@ -50,6 +50,9 @@ pub struct ScrcpyOptions {
     pub screen_fps: Option<u32>,
     /// "max" = lo mejor que dé el teléfono; "custom" = lo elegido.
     pub quality: Option<String>,
+    /// Mantener la ventana siempre encima de otras ventanas (`--always-on-top`).
+    #[serde(rename = "alwaysOnTop", default)]
+    pub always_on_top: Option<bool>,
     /// Nivel de protección térmica (lo fija el backend, no la UI).
     #[serde(default, skip_deserializing)]
     pub throttle: Option<u8>,
@@ -83,6 +86,7 @@ impl ScrcpyOptions {
             quality: self.quality.clone(),
             wifi: false,
             show_window: false,
+            always_on_top: self.always_on_top,
         }
     }
 

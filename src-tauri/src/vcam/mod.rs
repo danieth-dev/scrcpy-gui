@@ -6,12 +6,33 @@ use serde::Serialize;
 
 use crate::profile::ResolvedProfile;
 
+/// Estado ligero (sin bloqueos) de la cámara virtual para refrescar la bandeja del sistema.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct VcamTraySnapshot {
+    pub running: bool,
+    pub show_window: bool,
+    pub paused: bool,
+    pub consumer_active: bool,
+    pub supports_live_controls: bool,
+}
+
 #[derive(Debug, Clone, Serialize)]
 pub struct VcamStatus {
     pub running: bool,
     /// true si la sesión activa muestra también la ventana `scrcpy Cámara`.
     #[serde(rename = "showWindow")]
     pub show_window: bool,
+    /// true si la webcam está en pausa (enviando imagen de privacidad sin desconectar).
+    pub paused: bool,
+    /// true si la ventana `scrcpy Cámara` está fijada siempre encima.
+    #[serde(rename = "alwaysOnTop")]
+    pub always_on_top: bool,
+    /// true si una app externa (OBS, Discord, Zoom…) está leyendo frames activamente.
+    #[serde(rename = "consumerActive")]
+    pub consumer_active: bool,
+    /// true si el backend permite pausa/espejo/ocultar-ventana en 0 ms sin reiniciar.
+    #[serde(rename = "supportsLiveControls")]
+    pub supports_live_controls: bool,
     #[serde(rename = "isDriverInstalled")]
     pub is_driver_installed: bool,
     /// Filtro de 32 bits en Windows (en Linux siempre true).
@@ -54,6 +75,7 @@ pub(crate) fn build_v4l2_scrcpy_args(
     scrcpy_ver: (u32, u32),
     compatible: bool,
     show_window: bool,
+    always_on_top: bool,
 ) -> Vec<String> {
     let mut args = vec![
         "-s".to_string(),
@@ -65,6 +87,9 @@ pub(crate) fn build_v4l2_scrcpy_args(
     if show_window {
         args.push("--window-title".to_string());
         args.push("scrcpy Cámara".to_string());
+        if always_on_top {
+            args.push("--always-on-top".to_string());
+        }
     } else {
         args.push("--no-window".to_string());
     }
@@ -167,7 +192,7 @@ mod tests {
             verified: true,
             throttle: 0,
         };
-        let args = build_v4l2_scrcpy_args("SER123", "/dev/video10", &prof, (4, 1), false, false);
+        let args = build_v4l2_scrcpy_args("SER123", "/dev/video10", &prof, (4, 1), false, false, false);
         assert!(args.contains(&"--no-window".to_string()));
         assert!(args.contains(&"--v4l2-sink=/dev/video10".to_string()));
         assert!(args.contains(&"--camera-id=1".to_string()));
@@ -176,12 +201,13 @@ mod tests {
         assert!(args.contains(&"--capture-orientation=flip90".to_string()));
         assert!(args.contains(&"--video-encoder=c2.android.hevc.encoder".to_string()));
 
-        let windowed = build_v4l2_scrcpy_args("SER123", "/dev/video10", &prof, (4, 1), false, true);
+        let windowed = build_v4l2_scrcpy_args("SER123", "/dev/video10", &prof, (4, 1), false, true, true);
         assert!(!windowed.contains(&"--no-window".to_string()));
         assert!(windowed.contains(&"--window-title".to_string()));
+        assert!(windowed.contains(&"--always-on-top".to_string()));
         assert!(windowed.contains(&"--v4l2-sink=/dev/video10".to_string()));
 
-        let compat = build_v4l2_scrcpy_args("SER123", "/dev/video10", &prof, (3, 1), true, false);
+        let compat = build_v4l2_scrcpy_args("SER123", "/dev/video10", &prof, (3, 1), true, false, false);
         assert!(compat.contains(&"--video-codec=h264".to_string()));
         assert!(!compat.iter().any(|a| a.starts_with("--video-encoder=")));
         assert!(!compat.iter().any(|a| a.starts_with("--video-codec-options=")));

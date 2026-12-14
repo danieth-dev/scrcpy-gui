@@ -7,7 +7,7 @@
 use std::fs::OpenOptions;
 use std::path::Path;
 use std::process::Stdio;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -20,7 +20,7 @@ use crate::health::HealthMonitor;
 use crate::profile::{self, wait_for_device, ProfileRequest, ResolvedProfile, Target};
 use crate::tools::{find_adb, find_scrcpy, sanitize_host_cmd, sanitize_host_std_cmd};
 
-use super::{build_v4l2_scrcpy_args, pick_preferred_loopback, VcamStatus};
+use super::{build_v4l2_scrcpy_args, pick_preferred_loopback, VcamStatus, VcamTraySnapshot};
 
 const LOG_CAP: usize = 16 * 1024;
 type SharedLog = Arc<std::sync::Mutex<String>>;
@@ -45,10 +45,14 @@ struct VcamState {
     reconnecting: Option<Arc<AtomicBool>>,
 }
 
+const TRAY_RUNNING: u8 = 1 << 0;
+const TRAY_WINDOW: u8 = 1 << 1;
+
 #[derive(Clone, Default)]
 pub struct VcamManager {
     state: Arc<Mutex<VcamState>>,
     active: Arc<AtomicBool>,
+    tray_flags: Arc<AtomicU8>,
 }
 
 fn now_ms() -> u64 {
@@ -271,6 +275,106 @@ impl VcamManager {
             st.session.is_some() || st.starting.is_some() || st.reconnecting.is_some(),
             Ordering::SeqCst,
         );
+        let flags = match st.session {
+            Some(ref s) => TRAY_RUNNING | if s.request.show_window { TRAY_WINDOW } else { 0 },
+            None => 0,
+        };
+        self.tray_flags.store(flags, Ordering::SeqCst);
+    }
+
+    pub fn tray_snapshot(&self) -> VcamTraySnapshot {
+        let f = self.tray_flags.load(Ordering::Relaxed);
+        VcamTraySnapshot {
+            running: f & TRAY_RUNNING != 0,
+            show_window: f & TRAY_WINDOW != 0,
+            paused: false,
+            consumer_active: false,
+            supports_live_controls: false,
+        }
+    }
+
+    pub async fn set_paused(&self, _paused: bool, _app: &AppHandle) -> Result<bool, String> {
+        Err("La pausa instantánea sin corte está disponible en Windows; en Linux usa Detener.".into())
+    }
+
+    pub async fn toggle_paused(&self, app: &AppHandle) -> Result<bool, String> {
+        self.set_paused(true, app).await
+    }
+
+    pub async fn set_mirror(&self, mirror: bool, app: &AppHandle) -> Result<bool, String> {
+        let info = {
+            let st = self.state.lock().await;
+            st.session.as_ref().map(|s| (s.serial.clone(), s.request.clone(), s.profile.throttle))
+        };
+        let Some((serial, mut req, throttle)) = info else {
+            return Err("No hay cámara virtual activa".into());
+        };
+        req.mirror = Some(mirror);
+        self.restart_inner(&serial, Some(req), throttle, app.clone()).await?;
+        let _ = app.emit("vcam:state", serde_json::json!({ "serial": serial, "mirror": mirror }));
+        Ok(mirror)
+    }
+
+    pub async fn set_always_on_top(&self, on_top: bool, app: &AppHandle) -> Result<bool, String> {
+        let info = {
+            let st = self.state.lock().await;
+            st.session.as_ref().map(|s| (s.serial.clone(), s.request.clone(), s.profile.throttle))
+        };
+        let Some((serial, mut req, throttle)) = info else {
+            return Err("No hay cámara virtual activa".into());
+        };
+        req.always_on_top = Some(on_top);
+        if req.show_window {
+            self.restart_inner(&serial, Some(req), throttle, app.clone()).await?;
+        } else {
+            let mut st = self.state.lock().await;
+            if let Some(sess) = st.session.as_mut() {
+                sess.request.always_on_top = Some(on_top);
+            }
+        }
+        let _ = app.emit("vcam:state", serde_json::json!({ "serial": serial, "alwaysOnTop": on_top }));
+        Ok(on_top)
+    }
+
+    pub async fn set_window_visible(&self, visible: bool, app: &AppHandle) -> Result<bool, String> {
+        let info = {
+            let st = self.state.lock().await;
+            st.session.as_ref().map(|s| (s.serial.clone(), s.request.clone(), s.profile.throttle))
+        };
+        let Some((serial, mut req, throttle)) = info else {
+            return Err("No hay cámara virtual activa".into());
+        };
+        if req.show_window == visible {
+            return Ok(visible);
+        }
+        req.show_window = visible;
+        // En Linux relanzamos scrcpy --v4l2-sink con o sin --no-window conservando started_at.
+        let (mut done, started_at) = {
+            let mut st = self.state.lock().await;
+            let Some(sess) = st.session.take_if(|s| s.serial == serial) else {
+                return Err("No hay cámara virtual activa".into());
+            };
+            sess.quiet.store(true, Ordering::SeqCst);
+            sess.stop.notify_one();
+            (sess.done, sess.started_at)
+        };
+        let _ = tokio::time::timeout(Duration::from_secs(6), done.wait_for(|d| *d)).await;
+        req.throttle = Some(throttle);
+        self.start_inner(serial.clone(), req, app.clone(), Some(started_at)).await?;
+        crate::refresh_tray(app);
+        let _ = app.emit("vcam:state", serde_json::json!({ "serial": serial, "showWindow": visible }));
+        Ok(visible)
+    }
+
+    pub async fn toggle_window_visible(&self, app: &AppHandle) -> Result<bool, String> {
+        let next = {
+            let st = self.state.lock().await;
+            let Some(sess) = st.session.as_ref() else {
+                return Err("No hay cámara virtual activa".into());
+            };
+            !sess.request.show_window
+        };
+        self.set_window_visible(next, app).await
     }
 
     pub fn has_active_session(&self) -> bool {
@@ -299,6 +403,10 @@ impl VcamManager {
                 VcamStatus {
                     running: true,
                     show_window: sess.request.show_window,
+                    paused: false,
+                    always_on_top: sess.request.always_on_top.unwrap_or(false),
+                    consumer_active: false,
+                    supports_live_controls: false,
                     is_driver_installed: driver_installed,
                     is_driver32_installed: true,
                     device_name,
@@ -313,6 +421,10 @@ impl VcamManager {
             None => VcamStatus {
                 running: false,
                 show_window: false,
+                paused: false,
+                always_on_top: false,
+                consumer_active: false,
+                supports_live_controls: false,
                 is_driver_installed: driver_installed,
                 is_driver32_installed: true,
                 device_name,
@@ -395,7 +507,15 @@ impl VcamManager {
             return Err(("Inicio cancelado".into(), None));
         }
 
-        let args = build_v4l2_scrcpy_args(serial, &v4l2_dev, &prof, scrcpy_ver, compatible, request.show_window);
+        let args = build_v4l2_scrcpy_args(
+            serial,
+            &v4l2_dev,
+            &prof,
+            scrcpy_ver,
+            compatible,
+            request.show_window,
+            request.always_on_top.unwrap_or(false),
+        );
         let mut cmd = Command::new(&scrcpy_path);
         sanitize_host_cmd(&mut cmd);
         if let Some(parent) = scrcpy_path.parent()
@@ -540,6 +660,7 @@ impl VcamManager {
             self.sync_active(&st);
             (generation, stop, quiet, done_tx)
         };
+        crate::refresh_tray(&app);
 
         let prof = bundle.prof;
         let mut child = bundle.child;
@@ -615,6 +736,7 @@ impl VcamManager {
                 if let (Some(err), Some(cancel)) = (error.clone(), reconnect_cancel) {
                     schedule_reconnect(mgr, serial, request, app, err, cancel);
                 } else {
+                    crate::refresh_tray(&app);
                     let _ = app.emit(
                         "vcam:stopped",
                         serde_json::json!({ "serial": serial, "error": error }),
@@ -669,8 +791,12 @@ impl VcamManager {
             sess.quiet.store(true, Ordering::SeqCst);
             sess.stop.notify_one();
             let keep_window = sess.request.show_window;
+            let keep_topmost = sess.request.always_on_top;
             let mut req = new_request.unwrap_or(sess.request);
             req.show_window = keep_window;
+            if req.always_on_top.is_none() {
+                req.always_on_top = keep_topmost;
+            }
             (req, sess.done, sess.started_at)
         };
         let _ = tokio::time::timeout(Duration::from_secs(6), done.wait_for(|d| *d)).await;

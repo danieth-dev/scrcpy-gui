@@ -749,6 +749,9 @@ pub struct ProfileRequest {
     /// Abre además la ventana `scrcpy Cámara` mientras alimenta la cámara virtual.
     #[serde(rename = "showWindow", default)]
     pub show_window: bool,
+    /// Mantener la ventana `scrcpy Cámara` siempre encima de otras ventanas.
+    #[serde(rename = "alwaysOnTop", default)]
+    pub always_on_top: Option<bool>,
 }
 
 /// ¿Serial de una conexión inalámbrica? (IP:puerto o adb-tls por mDNS)
@@ -816,6 +819,12 @@ pub struct ResolvedProfile {
 impl ResolvedProfile {
     /// ¿Cambia algo que obligue a relanzar la sesión? (las notas no cuentan)
     pub fn differs(&self, other: &ResolvedProfile) -> bool {
+        self.differs_except_mirror(other) || self.mirror != other.mirror
+    }
+
+    /// Igual que `differs`, pero ignorando `mirror` (en la cámara virtual de Windows
+    /// el espejo se aplica en vivo sobre el buffer RGBA en 0 ms sin reiniciar).
+    pub fn differs_except_mirror(&self, other: &ResolvedProfile) -> bool {
         self.camera_id != other.camera_id
             || self.facing != other.facing
             || self.width != other.width
@@ -828,7 +837,17 @@ impl ResolvedProfile {
             || (self.zoom - other.zoom).abs() > 0.01
             || self.torch != other.torch
             || self.orientation != other.orientation
-            || self.mirror != other.mirror
+    }
+
+    /// Solo rotación (sin flip) para cuando el espejo se aplica en vivo en CPU.
+    #[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+    pub fn rotation_only_arg(&self) -> Option<&'static str> {
+        match self.orientation {
+            90 => Some("90"),
+            180 => Some("180"),
+            270 => Some("270"),
+            _ => None,
+        }
     }
 
     /// Token de `--capture-orientation` / `capture_orientation` para scrcpy.

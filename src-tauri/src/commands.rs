@@ -1,5 +1,5 @@
 use std::collections::HashSet;
-use tauri::{AppHandle, State, Window};
+use tauri::{AppHandle, Emitter, State, Window};
 
 use crate::adb::{self, DevicesResult, SimpleResult};
 use crate::mdns::{QrPairingManager, QrStartResult};
@@ -29,7 +29,9 @@ pub async fn win_maximize(window: Window) {
 #[tauri::command]
 pub async fn win_close(window: Window, app: AppHandle) {
     if crate::has_active_work(&app) {
+        let _ = app.emit("app:hidden-to-tray", serde_json::json!({}));
         let _ = window.hide();
+        crate::refresh_tray(&app);
     } else {
         crate::graceful_exit(app);
     }
@@ -153,6 +155,7 @@ pub async fn scrcpy_launch(
     }
     let res = scrcpy.launch(app.clone(), serial.clone(), opts).await;
     if res.ok {
+        crate::refresh_tray(&app);
         monitor.ensure(serial, if is_camera { level } else { 0 }, app).await;
     }
     Ok(res)
@@ -161,9 +164,11 @@ pub async fn scrcpy_launch(
 #[tauri::command]
 pub async fn scrcpy_stop(
     scrcpy: State<'_, ScrcpyManager>,
+    app: AppHandle,
     serial: String,
 ) -> Result<serde_json::Value, String> {
     scrcpy.stop(&serial).await;
+    crate::refresh_tray(&app);
     Ok(serde_json::json!({ "ok": true }))
 }
 
@@ -262,9 +267,58 @@ pub async fn device_profile(
 }
 
 #[tauri::command]
-pub async fn vcam_stop(vcam: State<'_, VcamManager>) -> Result<serde_json::Value, String> {
+pub async fn vcam_stop(vcam: State<'_, VcamManager>, app: AppHandle) -> Result<serde_json::Value, String> {
     vcam.stop_and_wait(std::time::Duration::from_secs(4)).await;
+    crate::refresh_tray(&app);
     Ok(serde_json::json!({ "ok": true }))
+}
+
+#[tauri::command]
+pub async fn vcam_set_paused(
+    vcam: State<'_, VcamManager>,
+    app: AppHandle,
+    paused: bool,
+) -> Result<serde_json::Value, String> {
+    match vcam.set_paused(paused, &app).await {
+        Ok(p) => Ok(serde_json::json!({ "ok": true, "paused": p })),
+        Err(e) => Ok(serde_json::json!({ "ok": false, "error": e })),
+    }
+}
+
+#[tauri::command]
+pub async fn vcam_set_window_visible(
+    vcam: State<'_, VcamManager>,
+    app: AppHandle,
+    visible: bool,
+) -> Result<serde_json::Value, String> {
+    match vcam.set_window_visible(visible, &app).await {
+        Ok(v) => Ok(serde_json::json!({ "ok": true, "showWindow": v })),
+        Err(e) => Ok(serde_json::json!({ "ok": false, "error": e })),
+    }
+}
+
+#[tauri::command]
+pub async fn vcam_set_always_on_top(
+    vcam: State<'_, VcamManager>,
+    app: AppHandle,
+    always_on_top: bool,
+) -> Result<serde_json::Value, String> {
+    match vcam.set_always_on_top(always_on_top, &app).await {
+        Ok(v) => Ok(serde_json::json!({ "ok": true, "alwaysOnTop": v })),
+        Err(e) => Ok(serde_json::json!({ "ok": false, "error": e })),
+    }
+}
+
+#[tauri::command]
+pub async fn vcam_set_mirror(
+    vcam: State<'_, VcamManager>,
+    app: AppHandle,
+    mirror: bool,
+) -> Result<serde_json::Value, String> {
+    match vcam.set_mirror(mirror, &app).await {
+        Ok(v) => Ok(serde_json::json!({ "ok": true, "mirror": v })),
+        Err(e) => Ok(serde_json::json!({ "ok": false, "error": e })),
+    }
 }
 
 #[tauri::command]
@@ -351,7 +405,17 @@ pub async fn apply_settings(
         req.throttle = if level > 0 { Some(level) } else { None };
         let current = vcam.session_profile(&serial).await;
         let target = profile::resolve_for(&serial, &req, Target::Vcam).await;
-        if current.as_ref().is_some_and(|c| c.differs(&target)) {
+        let only_mirror_changed = cfg!(target_os = "windows")
+            && current
+                .as_ref()
+                .is_some_and(|c| !c.differs_except_mirror(&target) && c.mirror != target.mirror);
+        if only_mirror_changed {
+            // En Windows el espejo se aplica en 0 ms en CPU sin reiniciar la webcam.
+            vcam_res = match vcam.set_mirror(target.mirror, &app).await {
+                Ok(_) => serde_json::json!({ "serial": serial, "restarted": true, "instant": true, "profile": target }),
+                Err(e) => serde_json::json!({ "serial": serial, "restarted": false, "error": e }),
+            };
+        } else if current.as_ref().is_some_and(|c| c.differs(&target)) {
             vcam_res = match vcam.restart_with(&serial, req, level, app.clone()).await {
                 Ok(p) => serde_json::json!({ "serial": serial, "restarted": true, "profile": p }),
                 Err(e) => serde_json::json!({ "serial": serial, "restarted": false, "error": e }),

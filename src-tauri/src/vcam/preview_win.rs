@@ -8,6 +8,9 @@
 //!   (`HALFTONE`), conservando la relación de aspecto (16:9, 9:16 vertical, etc.)
 //!   con barras oscuras `#0b1512` y sin parpadeos (`WM_ERASEBKGND` -> 1).
 //! - Barra de título oscura nativa de Windows 10/11 (`DWMWA_USE_IMMERSIVE_DARK_MODE`).
+//! - Controles rápidos: clic derecho (menú contextual), doble clic / F / F11 para
+//!   pantalla completa, y atajos de teclado (`T` fijar encima, `M` espejo, `P` pausar,
+//!   `C` cambiar cámara, `O` orientación, `L` linterna, `H` ocultar ventana).
 
 use std::ffi::c_void;
 use std::sync::atomic::{AtomicBool, AtomicIsize, Ordering};
@@ -20,11 +23,15 @@ type Hicon = *mut c_void;
 type Hcursor = *mut c_void;
 type Hbrush = *mut c_void;
 type Hmenu = *mut c_void;
+type Hmonitor = *mut c_void;
 type WndProc = unsafe extern "system" fn(Hwnd, u32, usize, isize) -> isize;
 
 const CS_VREDRAW: u32 = 0x0001;
 const CS_HREDRAW: u32 = 0x0002;
+const CS_DBLCLKS: u32 = 0x0008;
 const WS_OVERLAPPEDWINDOW: u32 = 0x00CF_0000;
+const WS_POPUP: u32 = 0x8000_0000;
+const WS_VISIBLE: u32 = 0x1000_0000;
 const SW_SHOWNORMAL: i32 = 1;
 const SPI_GETWORKAREA: u32 = 0x0030;
 const IMAGE_ICON: u32 = 1;
@@ -32,9 +39,19 @@ const LR_DEFAULTSIZE: u32 = 0x0040;
 const LR_SHARED: u32 = 0x8000;
 const IDC_ARROW: usize = 32512;
 const IDI_APP_ICON: usize = 32512;
+const GWL_STYLE: i32 = -16;
 const GWLP_USERDATA: i32 = -21;
+
+const HWND_TOPMOST: Hwnd = -1isize as Hwnd;
+const HWND_NOTOPMOST: Hwnd = -2isize as Hwnd;
+const SWP_NOSIZE: u32 = 0x0001;
+const SWP_NOMOVE: u32 = 0x0002;
 const SWP_NOZORDER: u32 = 0x0004;
 const SWP_NOACTIVATE: u32 = 0x0010;
+const SWP_FRAMECHANGED: u32 = 0x0020;
+const SWP_NOOWNERZORDER: u32 = 0x0200;
+
+const MONITOR_DEFAULTTONEAREST: u32 = 2;
 const HALFTONE: i32 = 4;
 const DIB_RGB_COLORS: u32 = 0;
 const SRCCOPY: u32 = 0x00CC_0020;
@@ -45,11 +62,60 @@ const WM_PAINT: u32 = 0x000F;
 const WM_CLOSE: u32 = 0x0010;
 const WM_ERASEBKGND: u32 = 0x0014;
 const WM_GETMINMAXINFO: u32 = 0x0024;
+const WM_CONTEXTMENU: u32 = 0x007B;
+const WM_KEYDOWN: u32 = 0x0100;
+const WM_LBUTTONDBLCLK: u32 = 0x0203;
 const WM_APP_FRAME: u32 = 0x8001;
 const WM_APP_CLOSE: u32 = 0x8002;
+const WM_APP_SYNC: u32 = 0x8003;
+
+const MF_STRING: u32 = 0x0000;
+const MF_GRAYED: u32 = 0x0001;
+const MF_CHECKED: u32 = 0x0008;
+const MF_SEPARATOR: u32 = 0x0800;
+const TPM_LEFTALIGN: u32 = 0x0000;
+const TPM_RETURNCMD: u32 = 0x0100;
+const TPM_RIGHTBUTTON: u32 = 0x0002;
+
+const VK_ESCAPE: usize = 0x1B;
+const VK_F11: usize = 0x7A;
+
+const CMD_TOPMOST: usize = 1;
+const CMD_MIRROR: usize = 2;
+const CMD_PAUSE: usize = 3;
+const CMD_FACING: usize = 4;
+const CMD_ORIENT: usize = 5;
+const CMD_TORCH: usize = 6;
+const CMD_FULLSCREEN: usize = 7;
+const CMD_HIDE: usize = 8;
+const CMD_STOP: usize = 9;
 
 /// Color de fondo oscuro (`#0b1512` en formato Win32 `COLORREF` 0x00BBGGRR).
 const BG_COLORREF: u32 = 0x0012_150B;
+
+/// Acciones disparadas desde el menú contextual o atajos de `scrcpy Cámara`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PreviewAction {
+    ToggleTopmost,
+    ToggleMirror,
+    TogglePause,
+    SwitchFacing,
+    ToggleOrientation,
+    ToggleTorch,
+    HideWindow,
+    StopSession,
+}
+
+/// Estado sincronizado para etiquetas/checks del menú contextual y el título.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct PreviewMenuState {
+    pub topmost: bool,
+    pub mirror: bool,
+    pub paused: bool,
+    pub is_back: bool,
+    pub torch: bool,
+    pub is_vertical: bool,
+}
 
 #[repr(C)]
 #[derive(Clone, Copy, Default)]
@@ -74,6 +140,38 @@ struct MinMaxInfo {
     pt_max_position: Point,
     pt_min_track_size: Point,
     pt_max_track_size: Point,
+}
+
+#[repr(C)]
+struct MonitorInfo {
+    cb_size: u32,
+    rc_monitor: Rect,
+    rc_work: Rect,
+    dw_flags: u32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct WindowPlacement {
+    length: u32,
+    flags: u32,
+    show_cmd: u32,
+    pt_min_position: Point,
+    pt_max_position: Point,
+    rc_normal_position: Rect,
+}
+
+impl Default for WindowPlacement {
+    fn default() -> Self {
+        Self {
+            length: std::mem::size_of::<Self>() as u32,
+            flags: 0,
+            show_cmd: 0,
+            pt_min_position: Point::default(),
+            pt_max_position: Point::default(),
+            rc_normal_position: Rect::default(),
+        }
+    }
 }
 
 #[repr(C)]
@@ -181,6 +279,24 @@ unsafe extern "system" {
         cy: i32,
         flags: u32,
     ) -> i32;
+    fn SetWindowTextW(hwnd: Hwnd, lp_string: *const u16) -> i32;
+    fn GetWindowPlacement(hwnd: Hwnd, lpwndpl: *mut WindowPlacement) -> i32;
+    fn SetWindowPlacement(hwnd: Hwnd, lpwndpl: *const WindowPlacement) -> i32;
+    fn MonitorFromWindow(hwnd: Hwnd, dw_flags: u32) -> Hmonitor;
+    fn GetMonitorInfoW(hmonitor: Hmonitor, lpmi: *mut MonitorInfo) -> i32;
+    fn GetCursorPos(lp_point: *mut Point) -> i32;
+    fn CreatePopupMenu() -> Hmenu;
+    fn AppendMenuW(hmenu: Hmenu, u_flags: u32, u_id_new_item: usize, lp_new_item: *const u16) -> i32;
+    fn TrackPopupMenu(
+        hmenu: Hmenu,
+        u_flags: u32,
+        x: i32,
+        y: i32,
+        n_reserved: i32,
+        hwnd: Hwnd,
+        prc_rect: *const Rect,
+    ) -> i32;
+    fn DestroyMenu(hmenu: Hmenu) -> i32;
     fn FillRect(hdc: Hdc, rect: *const Rect, hbr: Hbrush) -> i32;
     fn SystemParametersInfoW(action: u32, param: u32, pv_param: *mut c_void, f_win_ini: u32) -> i32;
     fn LoadCursorW(instance: Hinstance, cursor_name: *const u16) -> Hcursor;
@@ -245,6 +361,22 @@ fn rgba_to_bgra(rgba: &[u8], bgra: &mut Vec<u8>) {
     }
 }
 
+/// Construye el título descriptivo de la ventana según su estado en vivo.
+fn format_window_title(base: &str, state: PreviewMenuState) -> String {
+    let mut tags = Vec::new();
+    if state.paused {
+        tags.push("Pausada");
+    }
+    if state.topmost {
+        tags.push("Fijada");
+    }
+    if tags.is_empty() {
+        base.to_string()
+    } else {
+        format!("{base} · {}", tags.join(" · "))
+    }
+}
+
 /// Calcula el rectángulo centrado `(x, y, w, h)` manteniendo la relación de
 /// aspecto exacta de `(src_w, src_h)` dentro de `(dst_w, dst_h)`.
 fn fit_aspect_rect(dst_w: i32, dst_h: i32, src_w: u32, src_h: u32) -> (i32, i32, i32, i32) {
@@ -257,25 +389,31 @@ fn fit_aspect_rect(dst_w: i32, dst_h: i32, src_w: u32, src_h: u32) -> (i32, i32,
     let dh = dst_h as i64;
 
     let (w, h) = if dw * sh > dh * sw {
-        // Más ancho que el vídeo: barras laterales (pillarbox).
-        (((dh * sw) / sh).max(1) as i32, dst_h)
+        // La ventana es más ancha que el vídeo: barras laterales.
+        let h = dh;
+        let w = (dh * sw / sh).max(1);
+        (w, h)
     } else {
-        // Más alto que el vídeo: barras arriba/abajo (letterbox).
-        (dst_w, ((dw * sh) / sw).max(1) as i32)
+        // La ventana es más alta que el vídeo: barras arriba/abajo.
+        let w = dw;
+        let h = (dw * sh / sw).max(1);
+        (w, h)
     };
-    let x = (dst_w - w) / 2;
-    let y = (dst_h - h) / 2;
-    (x, y, w, h)
+    let x = ((dw - w) / 2) as i32;
+    let y = ((dh - h) / 2) as i32;
+    (x, y, w as i32, h as i32)
 }
 
-/// Calcula un tamaño inicial cómodo dentro del área de trabajo de Windows.
+/// Calcula un tamaño inicial cómodo dentro del área de trabajo sin tapar toda la pantalla.
 fn initial_client_size(work_w: i32, work_h: i32, vid_w: u32, vid_h: u32) -> (i32, i32) {
-    let vw = vid_w.max(1);
-    let vh = vid_h.max(1);
-    let max_w = ((work_w * 68) / 100).clamp(480, 1080);
-    let max_h = ((work_h * 76) / 100).clamp(420, 820);
-    let (_, _, cw, ch) = fit_aspect_rect(max_w, max_h, vw, vh);
-    (cw.max(320), ch.max(240))
+    let max_w = ((work_w as f64) * 0.72).max(480.0);
+    let max_h = ((work_h as f64) * 0.78).max(360.0);
+    let vw = (vid_w.max(320)) as f64;
+    let vh = (vid_h.max(240)) as f64;
+    let scale = (max_w / vw).min(max_h / vh).min(1.0);
+    let cw = (vw * scale).round().max(360.0) as i32;
+    let ch = (vh * scale).round().max(240.0) as i32;
+    (cw, ch)
 }
 
 #[derive(Default)]
@@ -286,53 +424,66 @@ struct FrameSlot {
     dirty: bool,
 }
 
+type CloseCb = Arc<dyn Fn() + Send + Sync>;
+type ActionCb = Arc<dyn Fn(PreviewAction) + Send + Sync>;
+
 struct SharedState {
     hwnd: AtomicIsize,
     closed: AtomicBool,
     programmatic_close: AtomicBool,
     frame_pending: AtomicBool,
+    base_title: String,
+    menu_state: Mutex<PreviewMenuState>,
     slot: Mutex<FrameSlot>,
-    on_close: Mutex<Option<Arc<dyn Fn() + Send + Sync>>>,
+    on_close: Mutex<Option<CloseCb>>,
+    on_action: Mutex<Option<ActionCb>>,
 }
 
-/// Estado exclusivo del hilo de la ventana (sin bloqueos al pintar).
 struct WindowLocal {
     shared: Arc<SharedState>,
     bg_brush: Hbrush,
     width: u32,
     height: u32,
     bgra: Vec<u8>,
+    fullscreen: bool,
+    saved_placement: WindowPlacement,
+    saved_style: isize,
 }
 
-/// Controlador seguro entre hilos de la ventana `scrcpy Cámara`.
+/// Handle seguro entre hilos para la ventana de vista previa `scrcpy Cámara`.
 pub struct PreviewWindow {
     shared: Arc<SharedState>,
 }
 
 impl PreviewWindow {
+    /// Abre la ventana nativa en su propio hilo Win32 y espera a que el `HWND` esté listo.
     pub fn open(
         init_w: u32,
         init_h: u32,
         title: &str,
-        on_user_close: Arc<dyn Fn() + Send + Sync>,
+        initial_state: PreviewMenuState,
+        on_user_close: CloseCb,
+        on_action: ActionCb,
     ) -> Result<Arc<Self>, String> {
         let shared = Arc::new(SharedState {
             hwnd: AtomicIsize::new(0),
             closed: AtomicBool::new(false),
             programmatic_close: AtomicBool::new(false),
             frame_pending: AtomicBool::new(false),
+            base_title: title.to_string(),
+            menu_state: Mutex::new(initial_state),
             slot: Mutex::new(FrameSlot::default()),
             on_close: Mutex::new(Some(on_user_close)),
+            on_action: Mutex::new(Some(on_action)),
         });
 
         let (tx, rx) = mpsc::sync_channel::<Result<isize, String>>(1);
         let shared_t = shared.clone();
-        let title_owned = title.to_string();
 
         std::thread::Builder::new()
             .name("vcam-preview".into())
             .spawn(move || {
-                run_window_thread(shared_t, init_w, init_h, &title_owned, tx);
+                run_window_thread(shared_t, init_w, init_h, tx);
             })
             .map_err(|e| format!("No se pudo crear el hilo de vista previa: {e}"))?;
 
@@ -352,8 +503,24 @@ impl PreviewWindow {
 
     /// Cambia la callback invocada si el usuario cierra la ventana (útil al
     /// relanzar el stream en vivo sin cerrar la ventana).
-    pub fn set_on_close(&self, cb: Arc<dyn Fn() + Send + Sync>) {
+    pub fn set_on_close(&self, cb: CloseCb) {
         *self.shared.on_close.lock().unwrap() = Some(cb);
+    }
+
+    /// Cambia la callback invocada para acciones del menú contextual y atajos.
+    pub fn set_on_action(&self, cb: ActionCb) {
+        *self.shared.on_action.lock().unwrap() = Some(cb);
+    }
+
+    /// Actualiza estado de menú contextual, *Siempre encima* y título de la ventana.
+    pub fn set_menu_state(&self, state: PreviewMenuState) {
+        *self.shared.menu_state.lock().unwrap() = state;
+        let hwnd = self.shared.hwnd.load(Ordering::Relaxed);
+        if hwnd != 0 && !self.shared.closed.load(Ordering::Relaxed) {
+            unsafe {
+                PostMessageW(hwnd as Hwnd, WM_APP_SYNC, 0, 0);
+            }
+        }
     }
 
     /// Entrega el último frame RGBA sin bloquear nunca al hilo decodificador.
@@ -428,7 +595,7 @@ fn ensure_window_class(hinst: Hinstance) -> Result<(), String> {
             };
             let wc = WndClassExW {
                 cb_size: std::mem::size_of::<WndClassExW>() as u32,
-                style: CS_HREDRAW | CS_VREDRAW,
+                style: CS_HREDRAW | CS_VREDRAW | CS_DBLCLKS,
                 lpfn_wnd_proc: wnd_proc,
                 cb_cls_extra: 0,
                 cb_wnd_extra: 0,
@@ -456,11 +623,155 @@ fn work_area() -> Rect {
     rc
 }
 
+unsafe fn sync_window_chrome(hwnd: Hwnd, shared: &SharedState) {
+    unsafe {
+        let st = *shared.menu_state.lock().unwrap();
+        let insert_after = if st.topmost { HWND_TOPMOST } else { HWND_NOTOPMOST };
+        SetWindowPos(
+            hwnd,
+            insert_after,
+            0,
+            0,
+            0,
+            0,
+            SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
+        );
+        let title_w = to_wide(&format_window_title(&shared.base_title, st));
+        SetWindowTextW(hwnd, title_w.as_ptr());
+    }
+}
+
+unsafe fn toggle_fullscreen(hwnd: Hwnd, local: &mut WindowLocal) {
+    unsafe {
+        if !local.fullscreen {
+            local.saved_style = GetWindowLongPtrW(hwnd, GWL_STYLE);
+            local.saved_placement = WindowPlacement::default();
+            GetWindowPlacement(hwnd, &mut local.saved_placement);
+            let mon = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST);
+            let mut mi = MonitorInfo {
+                cb_size: std::mem::size_of::<MonitorInfo>() as u32,
+                rc_monitor: Rect::default(),
+                rc_work: Rect::default(),
+                dw_flags: 0,
+            };
+            if GetMonitorInfoW(mon, &mut mi) != 0 {
+                let st = *local.shared.menu_state.lock().unwrap();
+                let insert_after = if st.topmost { HWND_TOPMOST } else { std::ptr::null_mut() };
+                SetWindowLongPtrW(hwnd, GWL_STYLE, (WS_POPUP | WS_VISIBLE) as isize);
+                SetWindowPos(
+                    hwnd,
+                    insert_after,
+                    mi.rc_monitor.left,
+                    mi.rc_monitor.top,
+                    mi.rc_monitor.right - mi.rc_monitor.left,
+                    mi.rc_monitor.bottom - mi.rc_monitor.top,
+                    SWP_NOOWNERZORDER | SWP_FRAMECHANGED | if st.topmost { 0 } else { SWP_NOZORDER },
+                );
+                local.fullscreen = true;
+            }
+        } else {
+            let restore_style = if local.saved_style != 0 {
+                local.saved_style
+            } else {
+                (WS_OVERLAPPEDWINDOW | WS_VISIBLE) as isize
+            };
+            SetWindowLongPtrW(hwnd, GWL_STYLE, restore_style);
+            SetWindowPlacement(hwnd, &local.saved_placement);
+            let st = *local.shared.menu_state.lock().unwrap();
+            let insert_after = if st.topmost { HWND_TOPMOST } else { HWND_NOTOPMOST };
+            SetWindowPos(
+                hwnd,
+                insert_after,
+                0,
+                0,
+                0,
+                0,
+                SWP_NOMOVE | SWP_NOSIZE | SWP_NOOWNERZORDER | SWP_FRAMECHANGED,
+            );
+            local.fullscreen = false;
+        }
+    }
+}
+
+fn dispatch_action(shared: &SharedState, action: PreviewAction) {
+    if let Some(cb) = shared.on_action.lock().unwrap().clone() {
+        cb(action);
+    }
+}
+
+unsafe fn show_context_menu(hwnd: Hwnd, local: &mut WindowLocal, mut x: i32, mut y: i32) {
+    unsafe {
+        if x == -1 && y == -1 {
+            let mut pt = Point::default();
+            GetCursorPos(&mut pt);
+            x = pt.x;
+            y = pt.y;
+        }
+        let hmenu = CreatePopupMenu();
+        if hmenu.is_null() {
+            return;
+        }
+        let st = *local.shared.menu_state.lock().unwrap();
+        let add = |flags: u32, id: usize, label: &str| {
+            let w = to_wide(label);
+            AppendMenuW(hmenu, flags, id, w.as_ptr());
+        };
+        let chk = |on: bool| if on { MF_STRING | MF_CHECKED } else { MF_STRING };
+
+        add(chk(st.topmost), CMD_TOPMOST, "Siempre encima\tT");
+        add(chk(st.mirror), CMD_MIRROR, "Efecto espejo\tM");
+        add(chk(st.paused), CMD_PAUSE, "Pausar webcam (privacidad)\tP");
+        AppendMenuW(hmenu, MF_SEPARATOR, 0, std::ptr::null());
+        add(
+            MF_STRING,
+            CMD_FACING,
+            if st.is_back { "Cambiar a cámara frontal\tC" } else { "Cambiar a cámara trasera\tC" },
+        );
+        add(
+            MF_STRING,
+            CMD_ORIENT,
+            if st.is_vertical { "Cambiar a horizontal (16:9)\tO" } else { "Cambiar a vertical (9:16)\tO" },
+        );
+        add(
+            if st.is_back { chk(st.torch) } else { MF_STRING | MF_GRAYED },
+            CMD_TORCH,
+            "Linterna\tL",
+        );
+        add(chk(local.fullscreen), CMD_FULLSCREEN, "Pantalla completa\tF");
+        AppendMenuW(hmenu, MF_SEPARATOR, 0, std::ptr::null());
+        add(MF_STRING, CMD_HIDE, "Ocultar ventana (seguir como webcam)\tH");
+        add(MF_STRING, CMD_STOP, "Detener cámara");
+
+        let cmd = TrackPopupMenu(
+            hmenu,
+            TPM_LEFTALIGN | TPM_RIGHTBUTTON | TPM_RETURNCMD,
+            x,
+            y,
+            0,
+            hwnd,
+            std::ptr::null(),
+        ) as usize;
+        DestroyMenu(hmenu);
+
+        match cmd {
+            CMD_TOPMOST => dispatch_action(&local.shared, PreviewAction::ToggleTopmost),
+            CMD_MIRROR => dispatch_action(&local.shared, PreviewAction::ToggleMirror),
+            CMD_PAUSE => dispatch_action(&local.shared, PreviewAction::TogglePause),
+            CMD_FACING => dispatch_action(&local.shared, PreviewAction::SwitchFacing),
+            CMD_ORIENT => dispatch_action(&local.shared, PreviewAction::ToggleOrientation),
+            CMD_TORCH => dispatch_action(&local.shared, PreviewAction::ToggleTorch),
+            CMD_FULLSCREEN => toggle_fullscreen(hwnd, local),
+            CMD_HIDE => dispatch_action(&local.shared, PreviewAction::HideWindow),
+            CMD_STOP => dispatch_action(&local.shared, PreviewAction::StopSession),
+            _ => {}
+        }
+    }
+}
+
 fn run_window_thread(
     shared: Arc<SharedState>,
     init_w: u32,
     init_h: u32,
-    title: &str,
     ready: mpsc::SyncSender<Result<isize, String>>,
 ) {
     unsafe {
@@ -480,7 +791,8 @@ fn run_window_thread(
         let y = wa.top + ((wa.bottom - wa.top) - win_h) / 2;
 
         let class_name = to_wide("ScrcpyGuiCamPreview");
-        let title_w = to_wide(title);
+        let st = *shared.menu_state.lock().unwrap();
+        let title_w = to_wide(&format_window_title(&shared.base_title, st));
         let hwnd = CreateWindowExW(
             0,
             class_name.as_ptr(),
@@ -513,10 +825,16 @@ fn run_window_thread(
             width: init_w,
             height: init_h,
             bgra: Vec::new(),
+            fullscreen: false,
+            saved_placement: WindowPlacement::default(),
+            saved_style: 0,
         });
         SetWindowLongPtrW(hwnd, GWLP_USERDATA, Box::into_raw(local) as isize);
 
         ShowWindow(hwnd, SW_SHOWNORMAL);
+        if st.topmost {
+            sync_window_chrome(hwnd, &shared);
+        }
         UpdateWindow(hwnd);
         SetForegroundWindow(hwnd);
 
@@ -575,6 +893,47 @@ unsafe extern "system" fn wnd_proc(hwnd: Hwnd, msg: u32, w_param: usize, l_param
                 mmi.pt_min_track_size.y = 240;
                 0
             }
+            WM_APP_SYNC => {
+                if !ptr.is_null() {
+                    let local = &*ptr;
+                    sync_window_chrome(hwnd, &local.shared);
+                }
+                0
+            }
+            WM_LBUTTONDBLCLK => {
+                if !ptr.is_null() {
+                    let local = &mut *ptr;
+                    toggle_fullscreen(hwnd, local);
+                }
+                0
+            }
+            WM_CONTEXTMENU => {
+                if !ptr.is_null() {
+                    let local = &mut *ptr;
+                    let x = (l_param as i16) as i32;
+                    let y = ((l_param >> 16) as i16) as i32;
+                    show_context_menu(hwnd, local, x, y);
+                }
+                0
+            }
+            WM_KEYDOWN => {
+                if !ptr.is_null() {
+                    let local = &mut *ptr;
+                    match w_param {
+                        VK_ESCAPE if local.fullscreen => toggle_fullscreen(hwnd, local),
+                        VK_F11 | 0x46 => toggle_fullscreen(hwnd, local), // F / F11
+                        0x54 => dispatch_action(&local.shared, PreviewAction::ToggleTopmost), // T
+                        0x4D => dispatch_action(&local.shared, PreviewAction::ToggleMirror), // M
+                        0x50 => dispatch_action(&local.shared, PreviewAction::TogglePause), // P
+                        0x43 => dispatch_action(&local.shared, PreviewAction::SwitchFacing), // C
+                        0x4F => dispatch_action(&local.shared, PreviewAction::ToggleOrientation), // O
+                        0x4C => dispatch_action(&local.shared, PreviewAction::ToggleTorch), // L
+                        0x48 => dispatch_action(&local.shared, PreviewAction::HideWindow), // H
+                        _ => {}
+                    }
+                }
+                0
+            }
             WM_APP_FRAME => {
                 if !ptr.is_null() {
                     let local = &mut *ptr;
@@ -589,7 +948,7 @@ unsafe extern "system" fn wnd_proc(hwnd: Hwnd, msg: u32, w_param: usize, l_param
                         let had_frame = !local.bgra.is_empty();
                         let prev_landscape = local.width >= local.height;
                         let next_landscape = slot.width >= slot.height;
-                        if had_frame && prev_landscape != next_landscape {
+                        if had_frame && prev_landscape != next_landscape && !local.fullscreen {
                             flipped_aspect = true;
                         }
                         local.width = slot.width;
@@ -716,6 +1075,8 @@ mod tests {
         assert_eq!(std::mem::size_of::<BitmapInfoHeader>(), 40);
         assert_eq!(std::mem::size_of::<Rect>(), 16);
         assert_eq!(std::mem::size_of::<Point>(), 8);
+        assert_eq!(std::mem::size_of::<MonitorInfo>(), 40);
+        assert_eq!(std::mem::size_of::<WindowPlacement>(), 44);
         #[cfg(target_pointer_width = "64")]
         {
             assert_eq!(std::mem::size_of::<WndClassExW>(), 80);
@@ -726,13 +1087,11 @@ mod tests {
 
     #[test]
     fn fit_aspect_rect_preserves_ratio_and_centers() {
-        // 16:9 inside 1000x1000 -> letterboxed 1000x562 centered vertically
         let (x, y, w, h) = fit_aspect_rect(1000, 1000, 1920, 1080);
         assert_eq!((x, w), (0, 1000));
         assert_eq!(h, 562);
         assert_eq!(y, 219);
 
-        // 9:16 vertical inside 1000x1000 -> pillarboxed 562x1000 centered horizontally
         let (x, y, w, h) = fit_aspect_rect(1000, 1000, 1080, 1920);
         assert_eq!((y, h), (0, 1000));
         assert_eq!(w, 562);
@@ -745,5 +1104,15 @@ mod tests {
         let mut dst = Vec::new();
         rgba_to_bgra(&src, &mut dst);
         assert_eq!(dst, vec![30, 20, 10, 255, 64, 0, 255, 255]);
+    }
+
+    #[test]
+    fn formats_dynamic_window_title() {
+        let mut st = PreviewMenuState::default();
+        assert_eq!(format_window_title("scrcpy Cámara", st), "scrcpy Cámara");
+        st.topmost = true;
+        assert_eq!(format_window_title("scrcpy Cámara", st), "scrcpy Cámara · Fijada");
+        st.paused = true;
+        assert_eq!(format_window_title("scrcpy Cámara", st), "scrcpy Cámara · Pausada · Fijada");
     }
 }

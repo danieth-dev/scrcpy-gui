@@ -12,7 +12,7 @@
 
 use std::ffi::c_void;
 use std::process::Stdio;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -29,8 +29,8 @@ use crate::profile::{
     DEVICE_SERVER_PATH,
 };
 use crate::decoder;
-use super::preview_win::PreviewWindow;
-use super::VcamStatus;
+use super::preview_win::{PreviewAction, PreviewMenuState, PreviewWindow};
+use super::{VcamStatus, VcamTraySnapshot};
 
 const LOG_CAP: usize = 16 * 1024;
 
@@ -105,6 +105,7 @@ pub struct UnityCaptureSender {
     p_header: *mut SharedMemHeader,
     p_data: *mut u8,
     max_payload_size: usize,
+    last_consumer_want: Option<Instant>,
 }
 
 // Los punteros sólo se usan desde la tarea que posee el sender.
@@ -186,6 +187,7 @@ impl UnityCaptureSender {
                 p_header,
                 p_data,
                 max_payload_size: max_img_size,
+                last_consumer_want: None,
             })
         }
     }
@@ -197,6 +199,9 @@ impl UnityCaptureSender {
         }
 
         unsafe {
+            if !self.h_want_event.is_null() && WaitForSingleObject(self.h_want_event, 0) == WAIT_OBJECT_0 {
+                self.last_consumer_want = Some(Instant::now());
+            }
             if WaitForSingleObject(self.h_mutex, 30) != WAIT_OBJECT_0 {
                 return false;
             }
@@ -220,6 +225,85 @@ impl UnityCaptureSender {
 
         true
     }
+
+    /// true si alguna app externa (OBS, Discord, Zoom, Chrome…) pidió un frame recientemente.
+    pub fn is_consumer_active(&self) -> bool {
+        self.last_consumer_want.is_some_and(|t| t.elapsed() < Duration::from_secs(3))
+    }
+}
+
+/// Invierte horizontalmente un frame RGBA8 compacto (fila por fila) sin realocar.
+pub(crate) fn flip_rgba_horizontal_into(width: usize, height: usize, src: &[u8], dst: &mut Vec<u8>) {
+    let row_bytes = width * 4;
+    if row_bytes == 0 || src.len() < row_bytes * height {
+        dst.clear();
+        dst.extend_from_slice(src);
+        return;
+    }
+    if dst.len() != src.len() {
+        dst.resize(src.len(), 0);
+    }
+    for y in 0..height {
+        let off = y * row_bytes;
+        let (src_px, _) = src[off..off + row_bytes].as_chunks::<4>();
+        let (dst_px, _) = dst[off..off + row_bytes].as_chunks_mut::<4>();
+        for (d, s) in dst_px.iter_mut().zip(src_px.iter().rev()) {
+            *d = *s;
+        }
+    }
+}
+
+/// Genera un frame oscuro de privacidad (`#0b1512`) con icono minimalista de cámara
+/// tachada centrado (se cachea por resolución para 0 asignaciones en pausa).
+pub(crate) fn make_privacy_frame(width: u32, height: u32) -> Vec<u8> {
+    let w = width as usize;
+    let h = height as usize;
+    let mut buf = vec![0u8; w * h * 4];
+    let bg = [11u8, 21, 18, 255];      // #0b1512
+    let card = [22u8, 40, 34, 255];    // #162822
+    let ring = [42u8, 74, 62, 255];    // #2a4a3e
+    let slash = [61u8, 220, 132, 255]; // #3ddc84
+
+    let (px, _) = buf.as_chunks_mut::<4>();
+    px.fill(bg);
+
+    let min_dim = (w.min(h) as i32).max(64);
+    let cx = (w as i32) / 2;
+    let cy = (h as i32) / 2;
+    let body_w = (min_dim / 6).max(32);
+    let body_h = (body_w * 7) / 10;
+    let lens_r = (body_h / 2).max(10);
+    let slash_half = (body_w * 9) / 10;
+    let stroke = (min_dim / 140).clamp(2, 6);
+
+    let y0 = (cy - slash_half - stroke).max(0) as usize;
+    let y1 = (cy + slash_half + stroke).min(h as i32) as usize;
+    let x0 = (cx - slash_half - stroke).max(0) as usize;
+    let x1 = (cx + slash_half + stroke).min(w as i32) as usize;
+
+    for y in y0..y1 {
+        let dy = y as i32 - cy;
+        for x in x0..x1 {
+            let dx = x as i32 - cx;
+            let idx = y * w + x;
+            let in_body = dx.abs() <= body_w && dy.abs() <= body_h;
+            let in_top = dx.abs() <= body_w / 2 && dy >= -(body_h + body_h / 3) && dy <= -body_h;
+            if in_body || in_top {
+                px[idx] = card;
+                let dist2 = dx * dx + dy * dy;
+                let r_out = lens_r * lens_r;
+                let r_in = (lens_r - stroke * 2).max(2);
+                let r_in2 = r_in * r_in;
+                if dist2 <= r_out && dist2 >= r_in2 {
+                    px[idx] = ring;
+                }
+            }
+            if dx.abs() <= slash_half && dy.abs() <= slash_half && (dx - dy).abs() <= stroke {
+                px[idx] = slash;
+            }
+        }
+    }
+    buf
 }
 
 impl Drop for UnityCaptureSender {
@@ -239,6 +323,15 @@ impl Drop for UnityCaptureSender {
 
 // ── Estado interno ────────────────────────────────────────────────────────
 
+type PreviewSlot = Arc<std::sync::Mutex<Option<Arc<PreviewWindow>>>>;
+type PreviewCloseCb = Arc<dyn Fn() + Send + Sync>;
+type PreviewActionCb = Arc<dyn Fn(PreviewAction) + Send + Sync>;
+
+const TRAY_RUNNING: u8 = 1 << 0;
+const TRAY_WINDOW: u8 = 1 << 1;
+const TRAY_PAUSED: u8 = 1 << 2;
+const TRAY_CONSUMER: u8 = 1 << 3;
+
 struct ActiveVcamSession {
     generation: u64,
     serial: String,
@@ -252,8 +345,14 @@ struct ActiveVcamSession {
     quiet: Arc<AtomicBool>,
     /// Pasa a true cuando el supervisor ha liberado cámara, túnel y memoria.
     done: watch::Receiver<bool>,
-    /// Ventana nativa `scrcpy Cámara` (presente si `request.show_window == true`).
-    preview: Option<Arc<PreviewWindow>>,
+    /// Ventana nativa `scrcpy Cámara` (puede abrirse/ocultarse en 0 ms sin cortar la webcam).
+    preview: PreviewSlot,
+    /// Controles instantáneos sobre el pipeline RGBA (0 ms, sin reiniciar scrcpy-server).
+    live_mirror: Arc<AtomicBool>,
+    live_paused: Arc<AtomicBool>,
+    live_topmost: Arc<AtomicBool>,
+    consumer_active: Arc<AtomicBool>,
+    last_dims: Arc<std::sync::Mutex<(u32, u32)>>,
 }
 
 #[derive(Default)]
@@ -272,6 +371,8 @@ pub struct VcamManager {
     state: Arc<Mutex<VcamState>>,
     /// Indicador libre de bloqueos: hay sesión activa, arrancando o reconectando.
     active: Arc<AtomicBool>,
+    /// Bits de estado para la bandeja del sistema (sin bloqueos).
+    tray_flags: Arc<AtomicU8>,
 }
 
 fn now_ms() -> u64 {
@@ -553,6 +654,268 @@ impl VcamManager {
             st.session.is_some() || st.starting.is_some() || st.reconnecting.is_some(),
             Ordering::SeqCst,
         );
+        let flags = match st.session {
+            Some(ref s) => {
+                let mut f = TRAY_RUNNING;
+                if s.request.show_window {
+                    f |= TRAY_WINDOW;
+                }
+                if s.live_paused.load(Ordering::Relaxed) {
+                    f |= TRAY_PAUSED;
+                }
+                if s.consumer_active.load(Ordering::Relaxed) {
+                    f |= TRAY_CONSUMER;
+                }
+                f
+            }
+            None => 0,
+        };
+        self.tray_flags.store(flags, Ordering::SeqCst);
+    }
+
+    pub fn tray_snapshot(&self) -> VcamTraySnapshot {
+        let f = self.tray_flags.load(Ordering::Relaxed);
+        VcamTraySnapshot {
+            running: f & TRAY_RUNNING != 0,
+            show_window: f & TRAY_WINDOW != 0,
+            paused: f & TRAY_PAUSED != 0,
+            consumer_active: f & TRAY_CONSUMER != 0,
+            supports_live_controls: true,
+        }
+    }
+
+    fn menu_state_for(sess: &ActiveVcamSession) -> PreviewMenuState {
+        PreviewMenuState {
+            topmost: sess.live_topmost.load(Ordering::Relaxed),
+            mirror: sess.live_mirror.load(Ordering::Relaxed),
+            paused: sess.live_paused.load(Ordering::Relaxed),
+            is_back: sess.profile.facing == "back",
+            torch: sess.profile.torch,
+            is_vertical: sess.profile.vertical,
+        }
+    }
+
+    fn build_preview_callbacks(
+        &self,
+        app: AppHandle,
+        stop: Arc<Notify>,
+        consumer_active: Arc<AtomicBool>,
+    ) -> (PreviewCloseCb, PreviewActionCb) {
+        let mgr_close = self.clone();
+        let app_close = app.clone();
+        let close_cb: Arc<dyn Fn() + Send + Sync> = Arc::new(move || {
+            let mgr_c = mgr_close.clone();
+            let app_c = app_close.clone();
+            let consumer_c = consumer_active.clone();
+            let stop_c = stop.clone();
+            tauri::async_runtime::spawn(async move {
+                if consumer_c.load(Ordering::Relaxed) {
+                    let _ = mgr_c.on_preview_hidden_by_user(&app_c).await;
+                } else {
+                    stop_c.notify_one();
+                }
+            });
+        });
+
+        let mgr_act = self.clone();
+        let app_act = app;
+        let action_cb: Arc<dyn Fn(PreviewAction) + Send + Sync> = Arc::new(move |action| {
+            let mgr_a = mgr_act.clone();
+            let app_a = app_act.clone();
+            tauri::async_runtime::spawn(async move {
+                match action {
+                    PreviewAction::ToggleTopmost => {
+                        let cur = mgr_a.is_always_on_top().await;
+                        let _ = mgr_a.set_always_on_top(!cur, &app_a).await;
+                    }
+                    PreviewAction::ToggleMirror => {
+                        let cur = mgr_a.is_mirror().await;
+                        if let Ok(next) = mgr_a.set_mirror(!cur, &app_a).await {
+                            let _ = app_a.emit("vcam:action", serde_json::json!({ "action": "mirror", "value": next }));
+                        }
+                    }
+                    PreviewAction::TogglePause => {
+                        let _ = mgr_a.toggle_paused(&app_a).await;
+                    }
+                    PreviewAction::HideWindow => {
+                        let _ = mgr_a.set_window_visible(false, &app_a).await;
+                    }
+                    PreviewAction::StopSession => {
+                        let _ = mgr_a.stop().await;
+                        crate::refresh_tray(&app_a);
+                    }
+                    PreviewAction::SwitchFacing => {
+                        let _ = app_a.emit("vcam:action", serde_json::json!({ "action": "switch_facing" }));
+                    }
+                    PreviewAction::ToggleOrientation => {
+                        let _ = app_a.emit("vcam:action", serde_json::json!({ "action": "toggle_orientation" }));
+                    }
+                    PreviewAction::ToggleTorch => {
+                        let _ = app_a.emit("vcam:action", serde_json::json!({ "action": "toggle_torch" }));
+                    }
+                }
+            });
+        });
+
+        (close_cb, action_cb)
+    }
+
+    async fn is_always_on_top(&self) -> bool {
+        self.state
+            .lock()
+            .await
+            .session
+            .as_ref()
+            .is_some_and(|s| s.live_topmost.load(Ordering::Relaxed))
+    }
+
+    async fn is_mirror(&self) -> bool {
+        self.state
+            .lock()
+            .await
+            .session
+            .as_ref()
+            .is_some_and(|s| s.live_mirror.load(Ordering::Relaxed))
+    }
+
+    fn emit_vcam_state(app: &AppHandle, sess: &ActiveVcamSession, reason: Option<&str>) {
+        let _ = app.emit(
+            "vcam:state",
+            serde_json::json!({
+                "serial": sess.serial,
+                "showWindow": sess.request.show_window,
+                "paused": sess.live_paused.load(Ordering::Relaxed),
+                "mirror": sess.live_mirror.load(Ordering::Relaxed),
+                "alwaysOnTop": sess.live_topmost.load(Ordering::Relaxed),
+                "consumerActive": sess.consumer_active.load(Ordering::Relaxed),
+                "reason": reason,
+            }),
+        );
+    }
+
+    async fn on_preview_hidden_by_user(&self, app: &AppHandle) -> Result<(), String> {
+        {
+            let mut st = self.state.lock().await;
+            let Some(sess) = st.session.as_mut() else {
+                return Ok(());
+            };
+            sess.request.show_window = false;
+            let _ = sess.preview.lock().unwrap().take();
+            Self::emit_vcam_state(app, sess, Some("hidden_consumer_active"));
+            self.sync_active(&st);
+        }
+        crate::refresh_tray(app);
+        Ok(())
+    }
+
+    pub async fn set_paused(&self, paused: bool, app: &AppHandle) -> Result<bool, String> {
+        {
+            let st = self.state.lock().await;
+            let Some(sess) = st.session.as_ref() else {
+                return Err("No hay cámara virtual activa".into());
+            };
+            sess.live_paused.store(paused, Ordering::SeqCst);
+            if let Some(ref pv) = *sess.preview.lock().unwrap() {
+                pv.set_menu_state(Self::menu_state_for(sess));
+            }
+            Self::emit_vcam_state(app, sess, None);
+            self.sync_active(&st);
+        }
+        crate::refresh_tray(app);
+        Ok(paused)
+    }
+
+    pub async fn toggle_paused(&self, app: &AppHandle) -> Result<bool, String> {
+        let next = {
+            let st = self.state.lock().await;
+            let Some(sess) = st.session.as_ref() else {
+                return Err("No hay cámara virtual activa".into());
+            };
+            !sess.live_paused.load(Ordering::Relaxed)
+        };
+        self.set_paused(next, app).await
+    }
+
+    pub async fn set_mirror(&self, mirror: bool, app: &AppHandle) -> Result<bool, String> {
+        {
+            let mut st = self.state.lock().await;
+            let Some(sess) = st.session.as_mut() else {
+                return Err("No hay cámara virtual activa".into());
+            };
+            sess.live_mirror.store(mirror, Ordering::SeqCst);
+            sess.profile.mirror = mirror;
+            sess.request.mirror = Some(mirror);
+            if let Some(ref pv) = *sess.preview.lock().unwrap() {
+                pv.set_menu_state(Self::menu_state_for(sess));
+            }
+            Self::emit_vcam_state(app, sess, None);
+        }
+        Ok(mirror)
+    }
+
+    pub async fn set_always_on_top(&self, on_top: bool, app: &AppHandle) -> Result<bool, String> {
+        {
+            let mut st = self.state.lock().await;
+            let Some(sess) = st.session.as_mut() else {
+                return Err("No hay cámara virtual activa".into());
+            };
+            sess.live_topmost.store(on_top, Ordering::SeqCst);
+            sess.request.always_on_top = Some(on_top);
+            if let Some(ref pv) = *sess.preview.lock().unwrap() {
+                pv.set_menu_state(Self::menu_state_for(sess));
+            }
+            Self::emit_vcam_state(app, sess, None);
+        }
+        Ok(on_top)
+    }
+
+    pub async fn set_window_visible(&self, visible: bool, app: &AppHandle) -> Result<bool, String> {
+        {
+            let mut st = self.state.lock().await;
+            let Some(sess) = st.session.as_mut() else {
+                return Err("No hay cámara virtual activa".into());
+            };
+            if visible {
+                let already_open = sess
+                    .preview
+                    .lock()
+                    .unwrap()
+                    .as_ref()
+                    .is_some_and(|p| !p.is_closed());
+                if !already_open {
+                    let (pw, ph) = *sess.last_dims.lock().unwrap();
+                    let (close_cb, action_cb) = self.build_preview_callbacks(
+                        app.clone(),
+                        sess.stop.clone(),
+                        sess.consumer_active.clone(),
+                    );
+                    let menu_state = Self::menu_state_for(sess);
+                    let pv = PreviewWindow::open(pw, ph, "scrcpy Cámara", menu_state, close_cb, action_cb)?;
+                    *sess.preview.lock().unwrap() = Some(pv);
+                }
+                sess.request.show_window = true;
+            } else {
+                sess.request.show_window = false;
+                if let Some(pv) = sess.preview.lock().unwrap().take() {
+                    pv.close();
+                }
+            }
+            Self::emit_vcam_state(app, sess, None);
+            self.sync_active(&st);
+        }
+        crate::refresh_tray(app);
+        Ok(visible)
+    }
+
+    pub async fn toggle_window_visible(&self, app: &AppHandle) -> Result<bool, String> {
+        let next = {
+            let st = self.state.lock().await;
+            let Some(sess) = st.session.as_ref() else {
+                return Err("No hay cámara virtual activa".into());
+            };
+            !sess.request.show_window
+        };
+        self.set_window_visible(next, app).await
     }
 
     pub fn has_active_session(&self) -> bool {
@@ -621,6 +984,10 @@ impl VcamManager {
                 VcamStatus {
                     running: true,
                     show_window: sess.request.show_window,
+                    paused: sess.live_paused.load(Ordering::Relaxed),
+                    always_on_top: sess.live_topmost.load(Ordering::Relaxed),
+                    consumer_active: sess.consumer_active.load(Ordering::Relaxed),
+                    supports_live_controls: true,
                     is_driver_installed: driver_installed,
                     is_driver32_installed: driver32_installed,
                     device_name: None,
@@ -635,6 +1002,10 @@ impl VcamManager {
             None => VcamStatus {
                 running: false,
                 show_window: false,
+                paused: false,
+                always_on_top: false,
+                consumer_active: false,
+                supports_live_controls: true,
                 is_driver_installed: driver_installed,
                 is_driver32_installed: driver32_installed,
                 device_name: None,
@@ -775,7 +1146,9 @@ impl VcamManager {
         if prof.torch {
             cam_opts.push_str(" camera_torch=true");
         }
-        if let Some(orient) = prof.capture_orientation_arg() {
+        // En Windows el espejo horizontal se aplica en vivo sobre el buffer RGBA
+        // (0 ms, sin reiniciar el servidor); aquí sólo pedimos la rotación pura.
+        if let Some(orient) = prof.rotation_only_arg() {
             cam_opts.push_str(&format!(" capture_orientation={orient}"));
         }
         let mut codec_opts = format!(
@@ -923,17 +1296,33 @@ impl VcamManager {
         };
 
         let stop = Arc::new(Notify::new());
-        let preview: Option<Arc<PreviewWindow>> = if request.show_window {
-            let stop_for_win = stop.clone();
-            let close_cb: Arc<dyn Fn() + Send + Sync> = Arc::new(move || stop_for_win.notify_one());
+        let live_mirror = Arc::new(AtomicBool::new(bundle.prof.mirror));
+        let live_paused = Arc::new(AtomicBool::new(false));
+        let live_topmost = Arc::new(AtomicBool::new(request.always_on_top.unwrap_or(false)));
+        let consumer_active = Arc::new(AtomicBool::new(false));
+        let last_dims = Arc::new(std::sync::Mutex::new(bundle.prof.output_size()));
+
+        let menu_state = PreviewMenuState {
+            topmost: live_topmost.load(Ordering::Relaxed),
+            mirror: bundle.prof.mirror,
+            paused: false,
+            is_back: bundle.prof.facing == "back",
+            torch: bundle.prof.torch,
+            is_vertical: bundle.prof.vertical,
+        };
+        let initial_preview: Option<Arc<PreviewWindow>> = if request.show_window {
+            let (close_cb, action_cb) =
+                self.build_preview_callbacks(app.clone(), stop.clone(), consumer_active.clone());
             match keep_preview.filter(|p| !p.is_closed()) {
                 Some(existing) => {
                     existing.set_on_close(close_cb);
+                    existing.set_on_action(action_cb);
+                    existing.set_menu_state(menu_state);
                     Some(existing)
                 }
                 None => {
                     let (pw, ph) = bundle.prof.output_size();
-                    PreviewWindow::open(pw, ph, "scrcpy Cámara", close_cb).ok()
+                    PreviewWindow::open(pw, ph, "scrcpy Cámara", menu_state, close_cb, action_cb).ok()
                 }
             }
         } else {
@@ -942,6 +1331,7 @@ impl VcamManager {
             }
             None
         };
+        let preview_slot: PreviewSlot = Arc::new(std::sync::Mutex::new(initial_preview));
 
         let (generation, quiet, done_tx) = {
             let mut st = self.state.lock().await;
@@ -951,7 +1341,7 @@ impl VcamManager {
             if cancel_start.load(Ordering::SeqCst) {
                 self.sync_active(&st);
                 drop(st);
-                if let Some(pv) = preview {
+                if let Some(pv) = preview_slot.lock().unwrap().take() {
                     pv.close();
                 }
                 let _ = bundle.server.kill().await;
@@ -972,11 +1362,17 @@ impl VcamManager {
                 stop: stop.clone(),
                 quiet: quiet.clone(),
                 done: done_rx,
-                preview: preview.clone(),
+                preview: preview_slot.clone(),
+                live_mirror: live_mirror.clone(),
+                live_paused: live_paused.clone(),
+                live_topmost: live_topmost.clone(),
+                consumer_active: consumer_active.clone(),
+                last_dims: last_dims.clone(),
             });
             self.sync_active(&st);
             (generation, quiet, done_tx)
         };
+        crate::refresh_tray(&app);
 
         let prof = bundle.prof;
         let adb_path = bundle.adb_path;
@@ -993,10 +1389,11 @@ impl VcamManager {
         let started = Instant::now();
         let started_at_ms = keep_started_at.unwrap_or_else(now_ms);
         let prof_for_sup = prof.clone();
-        let preview_w = preview.clone();
-        let preview_sup = preview;
+        let preview_w = preview_slot.clone();
+        let preview_sup = preview_slot;
+        let tray_flags_w = self.tray_flags.clone();
         tokio::spawn(async move {
-            // Hilo dedicado: socket -> decodificar -> RGBA -> memoria Unity (+ vista previa opcional).
+            // Hilo dedicado: socket -> decodificar -> RGBA (+ espejo/pausa en vivo) -> Unity + vista previa.
             let app_t = app.clone();
             let serial_t = serial.clone();
             let got_frame = Arc::new(AtomicBool::new(false));
@@ -1005,13 +1402,52 @@ impl VcamManager {
                 let mut sent = 0u64;
                 let mut decoded = 0u64;
                 let mut window_start = Instant::now();
+                let mut mirror_buf: Vec<u8> = Vec::new();
+                let mut privacy_cache: (u32, u32, Vec<u8>) = (0, 0, Vec::new());
+                let mut prev_consumer = false;
                 let res = decoder::run_stream(sock, &mut dec, |w, h, rgba| {
                     got_frame_w.store(true, Ordering::Relaxed);
-                    if sender.send_frame(w as i32, h as i32, rgba) {
+                    if let Ok(mut dims) = last_dims.try_lock() {
+                        *dims = (w, h);
+                    }
+                    let frame: &[u8] = if live_paused.load(Ordering::Relaxed) {
+                        if privacy_cache.0 != w || privacy_cache.1 != h {
+                            privacy_cache = (w, h, make_privacy_frame(w, h));
+                        }
+                        &privacy_cache.2
+                    } else if live_mirror.load(Ordering::Relaxed) {
+                        flip_rgba_horizontal_into(w as usize, h as usize, rgba, &mut mirror_buf);
+                        &mirror_buf
+                    } else {
+                        rgba
+                    };
+
+                    if sender.send_frame(w as i32, h as i32, frame) {
                         sent += 1;
                     }
-                    if let Some(ref pv) = preview_w {
-                        pv.submit_rgba(w, h, rgba);
+                    let consumer_now = sender.is_consumer_active();
+                    consumer_active.store(consumer_now, Ordering::Relaxed);
+                    if consumer_now != prev_consumer {
+                        prev_consumer = consumer_now;
+                        if consumer_now {
+                            tray_flags_w.fetch_or(TRAY_CONSUMER, Ordering::SeqCst);
+                        } else {
+                            tray_flags_w.fetch_and(!TRAY_CONSUMER, Ordering::SeqCst);
+                        }
+                        crate::refresh_tray(&app_t);
+                        let _ = app_t.emit(
+                            "vcam:state",
+                            serde_json::json!({
+                                "serial": serial_t,
+                                "consumerActive": consumer_now,
+                            }),
+                        );
+                    }
+
+                    if let Ok(guard) = preview_w.try_lock()
+                        && let Some(ref pv) = *guard
+                    {
+                        pv.submit_rgba(w, h, frame);
                     }
                     decoded += 1;
                     let elapsed = window_start.elapsed();
@@ -1025,7 +1461,8 @@ impl VcamManager {
                                 "decodedFps": (decoded as f64 / secs).round() as u64,
                                 "dropped": decoded - sent,
                                 "width": w,
-                                "height": h
+                                "height": h,
+                                "consumerActive": consumer_now
                             }),
                         );
                         decoded = 0;
@@ -1092,6 +1529,7 @@ impl VcamManager {
             };
             let _ = done_tx.send(true);
 
+            let active_preview = preview_sup.lock().unwrap().take();
             if will_fallback_fps {
                 profile::mark_fps_unsupported(&serial, &prof_for_sup);
                 let _ = app.emit(
@@ -1104,16 +1542,17 @@ impl VcamManager {
                         )
                     }),
                 );
-                schedule_fps_fallback(mgr, serial, request, app, started_at_ms, preview_sup);
+                schedule_fps_fallback(mgr, serial, request, app, started_at_ms, active_preview);
             } else if !quiet.load(Ordering::SeqCst) {
                 // Corte inesperado tras funcionar un rato (cable, cargador,
                 // Wi-Fi): reconectar solo en vez de dejar la cámara caída.
                 if let (Some(err), Some(cancel)) = (error.clone(), reconnect_cancel) {
-                    schedule_reconnect(mgr, serial, request, app, err, cancel, preview_sup);
+                    schedule_reconnect(mgr, serial, request, app, err, cancel, active_preview);
                 } else {
-                    if let Some(pv) = preview_sup {
+                    if let Some(pv) = active_preview {
                         pv.close();
                     }
+                    crate::refresh_tray(&app);
                     let _ = app.emit(
                         "vcam:stopped",
                         serde_json::json!({ "serial": serial, "error": error }),
@@ -1174,9 +1613,12 @@ impl VcamManager {
             sess.quiet.store(true, Ordering::SeqCst);
             sess.stop.notify_one();
             let keep_window = sess.request.show_window;
+            let keep_topmost = sess.live_topmost.load(Ordering::Relaxed);
             let mut req = new_request.unwrap_or(sess.request);
             req.show_window = keep_window;
-            (req, sess.done, sess.started_at, sess.preview)
+            req.always_on_top = Some(keep_topmost);
+            let pv = sess.preview.lock().unwrap().take();
+            (req, sess.done, sess.started_at, pv)
         };
         let _ = tokio::time::timeout(Duration::from_secs(6), done.wait_for(|d| *d)).await;
         request.throttle = Some(throttle);
@@ -1201,7 +1643,7 @@ impl VcamManager {
             cancel.store(true, Ordering::SeqCst);
         }
         if let Some(sess) = st.session.take() {
-            if let Some(pv) = sess.preview {
+            if let Some(pv) = sess.preview.lock().unwrap().take() {
                 pv.close();
             }
             // notify_one guarda el permiso aunque el supervisor aún no esté esperando.
@@ -1224,7 +1666,7 @@ impl VcamManager {
             }
             let done = st.session.take().map(|sess| {
                 sess.quiet.store(true, Ordering::SeqCst);
-                if let Some(pv) = sess.preview {
+                if let Some(pv) = sess.preview.lock().unwrap().take() {
                     pv.close();
                 }
                 sess.stop.notify_one();
@@ -1362,5 +1804,34 @@ mod driver_tests {
             super::extract_reg_sz_value(en).as_deref(),
             Some(r"D:\Portable\vendor\UnityCaptureFilter64.dll")
         );
+    }
+
+    #[test]
+    fn flips_rgba_rows_horizontally() {
+        // 3x2 RGBA image: row 0 = [A, B, C], row 1 = [D, E, F]
+        let src: Vec<u8> = vec![
+            1, 2, 3, 255,   4, 5, 6, 255,   7, 8, 9, 255,
+            10, 11, 12, 255, 13, 14, 15, 255, 16, 17, 18, 255,
+        ];
+        let mut dst = Vec::new();
+        super::flip_rgba_horizontal_into(3, 2, &src, &mut dst);
+        assert_eq!(
+            dst,
+            vec![
+                7, 8, 9, 255,   4, 5, 6, 255,   1, 2, 3, 255,
+                16, 17, 18, 255, 13, 14, 15, 255, 10, 11, 12, 255,
+            ]
+        );
+    }
+
+    #[test]
+    fn generates_privacy_frame_with_expected_size_and_accent() {
+        let buf = super::make_privacy_frame(320, 180);
+        assert_eq!(buf.len(), 320 * 180 * 4);
+        // Esquina superior izquierda = fondo oscuro #0b1512
+        assert_eq!(&buf[0..4], &[11, 21, 18, 255]);
+        // Centro contiene la barra verde #3ddc84
+        let mid = (90 * 320 + 160) * 4;
+        assert_eq!(&buf[mid..mid + 4], &[61, 220, 132, 255]);
     }
 }

@@ -12,19 +12,81 @@ pub mod vcam;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
-use tauri::menu::{Menu, MenuItem};
+use tauri::menu::{Menu, MenuItem, PredefinedMenuItem};
 use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
-use tauri::{AppHandle, Manager};
+use tauri::{AppHandle, Emitter, Manager};
 
 use crate::commands::*;
 use crate::mdns::QrPairingManager;
 use crate::scrcpy::ScrcpyManager;
 use crate::vcam::VcamManager;
 
+const TRAY_ID: &str = "main-tray";
+
 /// Indica si hay alguna sesión de ventana, cámara virtual o reconexión activa.
 pub fn has_active_work(app: &AppHandle) -> bool {
     app.state::<ScrcpyManager>().has_active_sessions()
         || app.state::<VcamManager>().has_active_session()
+}
+
+fn build_tray_menu(app: &AppHandle) -> tauri::Result<(Menu<tauri::Wry>, String)> {
+    let has_scrcpy = app.state::<ScrcpyManager>().has_active_sessions();
+    let vcam = app.state::<VcamManager>().tray_snapshot();
+
+    let mut items: Vec<Box<dyn tauri::menu::IsMenuItem<tauri::Wry>>> = Vec::new();
+    let tooltip: String;
+
+    if vcam.running || has_scrcpy {
+        let status_label = if vcam.running {
+            if vcam.paused {
+                "● Webcam en pausa (privacidad)"
+            } else if vcam.consumer_active {
+                "● Webcam en uso (Unity Video Capture)"
+            } else if cfg!(target_os = "windows") {
+                "● Webcam activa (Unity Video Capture)"
+            } else {
+                "● Webcam activa (v4l2loopback)"
+            }
+        } else {
+            "● Sesión de pantalla activa"
+        };
+        tooltip = format!("scrcpy GUI — {}", status_label.trim_start_matches("● "));
+        items.push(Box::new(MenuItem::with_id(app, "tray_status", status_label, false, None::<&str>)?));
+        if vcam.running {
+            let win_label = if vcam.show_window {
+                "Ocultar vista previa (seguir como webcam)"
+            } else {
+                "Mostrar vista previa (scrcpy Cámara)"
+            };
+            items.push(Box::new(MenuItem::with_id(app, "tray_toggle_preview", win_label, true, None::<&str>)?));
+            if vcam.supports_live_controls {
+                let pause_label = if vcam.paused { "Reanudar webcam" } else { "Pausar webcam (privacidad)" };
+                items.push(Box::new(MenuItem::with_id(app, "tray_toggle_pause", pause_label, true, None::<&str>)?));
+            }
+        }
+        items.push(Box::new(MenuItem::with_id(app, "tray_stop_all", "Detener sesiones activas", true, None::<&str>)?));
+        items.push(Box::new(PredefinedMenuItem::separator(app)?));
+    } else {
+        tooltip = "scrcpy GUI — Control de Android".to_string();
+    }
+
+    items.push(Box::new(MenuItem::with_id(app, "show", "Mostrar scrcpy GUI", true, None::<&str>)?));
+    items.push(Box::new(MenuItem::with_id(app, "quit", "Salir completamente", true, None::<&str>)?));
+
+    let refs: Vec<&dyn tauri::menu::IsMenuItem<tauri::Wry>> = items.iter().map(|b| b.as_ref()).collect();
+    let menu = Menu::with_items(app, &refs)?;
+    Ok((menu, tooltip))
+}
+
+/// Refresca el menú y el tooltip de la bandeja según el estado real de sesiones.
+pub fn refresh_tray(app: &AppHandle) {
+    let Some(tray) = app.tray_by_id(TRAY_ID) else {
+        return;
+    };
+    if let Ok((menu, tooltip)) = build_tray_menu(app) {
+        let _ = tray.set_menu(Some(menu));
+        let _ = tray.set_tooltip(Some(tooltip));
+    }
 }
 
 /// Cierra de forma limpia todas las sesiones de scrcpy y la cámara virtual
@@ -79,15 +141,13 @@ pub fn run() {
                 )?;
             }
 
-            // Configuración del System Tray (Bandeja del sistema)
-            let show_i = MenuItem::with_id(app, "show", "Mostrar scrcpy GUI", true, None::<&str>)?;
-            let quit_i = MenuItem::with_id(app, "quit", "Salir completamente", true, None::<&str>)?;
-            let menu = Menu::with_items(app, &[&show_i, &quit_i])?;
+            // Configuración del System Tray (Bandeja del sistema dinámica)
+            let (menu, tooltip) = build_tray_menu(app.handle())?;
 
-            let mut tray_builder = TrayIconBuilder::new()
+            let mut tray_builder = TrayIconBuilder::with_id(TRAY_ID)
                 .menu(&menu)
                 .show_menu_on_left_click(false)
-                .tooltip("scrcpy GUI — Control de Android");
+                .tooltip(tooltip);
 
             if let Some(icon) = app.default_window_icon() {
                 tray_builder = tray_builder.icon(icon.clone());
@@ -101,6 +161,33 @@ pub fn run() {
                             let _ = window.unminimize();
                             let _ = window.set_focus();
                         }
+                    }
+                    "tray_toggle_preview" => {
+                        let app_c = app.clone();
+                        tauri::async_runtime::spawn(async move {
+                            let vcam = app_c.state::<VcamManager>().inner().clone();
+                            let _ = vcam.toggle_window_visible(&app_c).await;
+                        });
+                    }
+                    "tray_toggle_pause" => {
+                        let app_c = app.clone();
+                        tauri::async_runtime::spawn(async move {
+                            let vcam = app_c.state::<VcamManager>().inner().clone();
+                            let _ = vcam.toggle_paused(&app_c).await;
+                        });
+                    }
+                    "tray_stop_all" => {
+                        let app_c = app.clone();
+                        tauri::async_runtime::spawn(async move {
+                            let scrcpy = app_c.state::<ScrcpyManager>().inner().clone();
+                            let vcam = app_c.state::<VcamManager>().inner().clone();
+                            let serial = vcam.active_serial().await;
+                            tokio::join!(scrcpy.stop_all(), vcam.stop_and_wait(Duration::from_secs(3)));
+                            if let Some(s) = serial {
+                                let _ = app_c.emit("vcam:stopped", serde_json::json!({ "serial": s, "error": null }));
+                            }
+                            refresh_tray(&app_c);
+                        });
                     }
                     "quit" => {
                         graceful_exit(app.clone());
@@ -148,7 +235,9 @@ pub fn run() {
                 let app = window.app_handle();
                 api.prevent_close();
                 if has_active_work(app) {
+                    let _ = app.emit("app:hidden-to-tray", serde_json::json!({}));
                     let _ = window.hide();
+                    refresh_tray(app);
                 } else {
                     graceful_exit(app.clone());
                 }
@@ -177,6 +266,10 @@ pub fn run() {
             vcam_get_status,
             vcam_start,
             vcam_stop,
+            vcam_set_paused,
+            vcam_set_window_visible,
+            vcam_set_always_on_top,
+            vcam_set_mirror,
             vcam_install_driver,
             device_profile,
             apply_settings

@@ -11,7 +11,21 @@
     devices: [],
     discoveredWifi: [],
     sessions: {},         // serial -> { serial, mode, startedAt, resolution, fps, pid }
-    vcam: { running: false, serial: null, showWindow: false, isDriverInstalled: false, deviceName: null, fps: 0, startedAt: null, resolution: null, profile: null },
+    vcam: {
+      running: false,
+      serial: null,
+      showWindow: false,
+      paused: false,
+      alwaysOnTop: false,
+      consumerActive: false,
+      supportsLiveControls: false,
+      isDriverInstalled: false,
+      deviceName: null,
+      fps: 0,
+      startedAt: null,
+      resolution: null,
+      profile: null,
+    },
     platform: /linux/i.test(navigator.platform || navigator.userAgent || '') ? 'linux' : 'windows',
     selectedDevice: null,
     settings: loadSettings(),
@@ -385,7 +399,9 @@
       return [
         dev.serial, dev.state || 'device', dev.brand, dev.model, dev.isWifi ? 1 : 0, dev.androidVersion, dev.batteryLevel,
         s ? `S:${s.mode}:${s.resolution}:${s.fps}` : '',
-        vcam ? `V:${state.vcam.showWindow ? 'W' : 'H'}:${state.vcam.resolution || ''}` : (state.vcam.isDriverInstalled ? 'D1' : 'D0'),
+        vcam
+          ? `V:${state.vcam.showWindow ? 'W' : 'H'}:${state.vcam.paused ? 'P' : 'L'}:${state.vcam.alwaysOnTop ? 'T' : ''}:${state.vcam.consumerActive ? 'C' : ''}:${state.vcam.resolution || ''}:${state.settings.cameraFacing}:${state.settings.orientation}:${state.settings.cameraMirror ? 1 : 0}:${state.settings.cameraTorch ? 1 : 0}:${Number(state.settings.cameraZoom || 1).toFixed(1)}`
+          : (state.vcam.isDriverInstalled ? 'D1' : 'D0'),
         hKey, rec ? 1 : 0,
       ].join('|');
     }).join('\n');
@@ -469,6 +485,7 @@
       const isVcamRunning = !!(state.vcam && state.vcam.running && state.vcam.serial === dev.serial);
       const isVcamWindow = isVcamRunning && !!state.vcam.showWindow;
       const isVcamHeadless = isVcamRunning && !state.vcam.showWindow;
+      const isVcamPaused = isVcamRunning && !!state.vcam.paused;
       const isCamWindowActive = isVcamWindow || isCamFallbackRunning;
       const session = state.sessions[dev.serial] || {};
       const showVcamStrip = isVcamRunning && !isRunning;
@@ -477,8 +494,11 @@
       card.dataset.serial = dev.serial;
       card.dataset.live = (isRunning || isVcamRunning) ? 'true' : 'false';
 
+      const vcamDisplayName = state.platform === 'linux'
+        ? (state.vcam.deviceName || 'v4l2loopback')
+        : 'Unity Video Capture';
       const liveTag = showVcamStrip
-        ? (isVcamWindow ? 'Cámara + Webcam' : 'Cámara virtual')
+        ? (isVcamPaused ? 'En pausa' : (isVcamWindow ? 'Cámara + Webcam' : 'Webcam activa'))
         : 'En vivo';
       const liveRes = showVcamStrip
         ? (state.vcam.resolution || '1920x1080').replace('x', '×')
@@ -491,17 +511,73 @@
 
       const canEnableWifi = !dev.isWifi && !hasWifiPeer(dev);
       const camBtnTitle = isCamWindowActive
-        ? (isVcamWindow ? 'Detener cámara en ventana y webcam' : 'Detener cámara en ventana')
+        ? (isVcamWindow ? 'Detener cámara y webcam' : 'Detener cámara en ventana')
         : isVcamHeadless
-          ? 'Abrir cámara en ventana (mantiene la webcam)'
+          ? 'Mostrar ventana scrcpy Cámara (sin cortar la webcam)'
           : state.vcam.isDriverInstalled
-            ? 'Cámara en ventana (también funciona como webcam)'
+            ? `Abrir ventana de cámara y activar webcam «${vcamDisplayName}»`
             : 'Cámara en ventana';
       const vcamBtnTitle = isVcamHeadless
         ? 'Detener cámara virtual'
         : isVcamWindow
-          ? 'Cambiar a cámara virtual sin ventana'
-          : 'Iniciar cámara virtual (solo webcam, sin ventana)';
+          ? 'Ocultar ventana (seguir como webcam en segundo plano)'
+          : 'Webcam en segundo plano (sin ventana)';
+
+      const vcamChipHtml = isVcamRunning
+        ? isVcamPaused
+          ? `<span class="chip temp warm" title="Enviando pantalla de privacidad sin desconectar la webcam">Webcam en pausa</span>`
+          : state.vcam.consumerActive
+            ? `<span class="chip" style="color:var(--accent);border-color:var(--accent)" title="Una app externa está recibiendo tu webcam ahora mismo">En uso · ${escHtml(vcamDisplayName)}</span>`
+            : `<span class="chip" style="color:var(--accent);border-color:var(--accent)" title="Elige esta cámara en OBS, Discord, Zoom, Meet o navegador">Webcam · ${escHtml(vcamDisplayName)}</span>`
+        : '';
+
+      const curFacing = (state.vcam.profile?.facing || state.settings.cameraFacing || 'front') === 'back' ? 'back' : 'front';
+      const curVert = state.settings.orientation === 'vertical';
+      const curMirror = !!state.settings.cameraMirror;
+      const curTorch = !!state.settings.cameraTorch;
+      const curZoom = Number(state.settings.cameraZoom || 1);
+      const maxZoom = sliderZoom ? (parseFloat(sliderZoom.max) || 5) : 5;
+      const torchAllowed = curFacing === 'back' && (!chkTorch || !chkTorch.disabled);
+
+      const vcamQuickBarHtml = isVcamRunning ? `
+        <div class="vcam-bar" aria-label="Controles rápidos de cámara">
+          <div class="vcam-ctrls">
+            <button type="button" class="vcam-ctrl" data-vc="facing" title="Cambiar entre cámara frontal y trasera">
+              <svg class="ico"><use href="#i-switch-cam"/></svg>${curFacing === 'back' ? 'Trasera' : 'Frontal'}
+            </button>
+            <button type="button" class="vcam-ctrl ${curVert ? 'is-on' : ''}" data-vc="orient" title="Cambiar entre Horizontal (16:9) y Vertical (9:16)">
+              <svg class="ico"><use href="#i-rotate"/></svg>${curVert ? 'Vertical' : 'Horizontal'}
+            </button>
+            <button type="button" class="vcam-ctrl ${curMirror ? 'is-on' : ''}" data-vc="mirror" title="Efecto espejo horizontal${state.vcam.supportsLiveControls ? ' (al instante, sin corte)' : ''}">
+              <svg class="ico"><use href="#i-flip"/></svg>Espejo
+            </button>
+            ${state.vcam.supportsLiveControls ? `
+            <button type="button" class="vcam-ctrl ${isVcamPaused ? 'is-warn' : ''}" data-vc="pause" title="${isVcamPaused ? 'Reanudar vídeo de la cámara' : 'Pausar vídeo (pantalla de privacidad sin desconectar la webcam)'}">
+              <svg class="ico"><use href="${isVcamPaused ? '#i-play' : '#i-pause'}"/></svg>${isVcamPaused ? 'Reanudar' : 'Pausar'}
+            </button>` : ''}
+            <button type="button" class="vcam-ctrl ${curTorch && torchAllowed ? 'is-on' : ''}" data-vc="torch" ${torchAllowed ? '' : 'disabled'} title="${torchAllowed ? 'Encender o apagar la linterna' : 'La linterna solo está disponible en la cámara trasera'}">
+              <svg class="ico"><use href="#i-flash"/></svg>Linterna
+            </button>
+            <button type="button" class="vcam-ctrl ${isVcamWindow ? 'is-on' : ''}" data-vc="window" title="${isVcamWindow ? 'Ocultar ventana sin cortar la webcam' : 'Abrir ventana de vista previa sin cortar la webcam'}">
+              <svg class="ico"><use href="${isVcamWindow ? '#i-eye-off' : '#i-eye'}"/></svg>${isVcamWindow ? 'Ocultar ventana' : 'Ver ventana'}
+            </button>
+            ${isVcamWindow ? `
+            <button type="button" class="vcam-ctrl ${state.vcam.alwaysOnTop ? 'is-on' : ''}" data-vc="topmost" title="Mantener la ventana scrcpy Cámara siempre encima">
+              <svg class="ico"><use href="#i-pin"/></svg>Fijar
+            </button>` : ''}
+          </div>
+          <div class="vcam-zoom-row">
+            <span>Zoom</span>
+            <input type="range" class="vcam-zoom-input" min="1" max="${maxZoom}" step="0.1" value="${curZoom.toFixed(1)}" aria-label="Zoom de la cámara">
+            <output class="mono">${curZoom.toFixed(1)}×</output>
+          </div>
+          <div class="vcam-bar-tip">
+            ${state.platform === 'linux'
+              ? `Elige <b>${escHtml(vcamDisplayName)}</b> en OBS, Discord, Zoom o navegador.`
+              : `Elige <b>Unity Video Capture</b> en Discord, OBS, Zoom o navegador${isVcamWindow ? ' · clic derecho en «scrcpy Cámara» para atajos.' : '.'}`}
+          </div>
+        </div>
+      ` : '';
 
       card.innerHTML = `
         <div class="device-top">
@@ -525,11 +601,11 @@
             <span class="batt-bar" aria-hidden="true">${renderBattBar(dev.batteryLevel)}</span>
             ${escHtml(dev.batteryLevel)}%
           </span>` : ''}
-          ${isVcamRunning ? `<span class="chip" style="color:var(--accent);border-color:var(--accent)">${isVcamWindow ? 'Cámara + Webcam activa' : 'Cámara virtual activa'}</span>` : ''}
+          ${vcamChipHtml}
           ${renderHealthChip(dev.serial)}
           ${(state.reconnecting || {})[dev.serial] ? `<span class="chip temp warm reconn">Reconectando…</span>` : ''}
         </div>
-        <div class="live-strip">
+        <div class="live-strip ${showVcamStrip && isVcamPaused ? 'is-paused' : ''}">
           <span class="tag"><span class="led"></span>${liveTag}</span>
           <span class="readout mono">
             <span class="session-res">${escHtml(liveRes)}</span>
@@ -537,17 +613,18 @@
             <span class="session-timer" data-timer-kind="${timerKind}">${formatDuration(timerStart)}</span>
           </span>
         </div>
+        ${vcamQuickBarHtml}
         <div class="actions">
           <button class="btn btn-primary go">
-            <svg class="ico"><use href="#i-monitor"/></svg>Ver pantalla
+            <svg class="ico"><use href="#i-monitor"/></svg>Pantalla
           </button>
           <button class="btn btn-danger stop">
             <svg class="ico"><use href="#i-stop"/></svg>Detener
           </button>
-          <button class="btn btn-icon btn-cam ${isCamWindowActive ? 'btn-danger' : ''}" aria-label="Cámara en ventana" title="${camBtnTitle}">
-            <svg class="ico"><use href="${isCamWindowActive ? '#i-stop' : '#i-camera'}"/></svg>
+          <button class="btn btn-cam ${isCamWindowActive ? 'btn-danger' : ''}" aria-label="Webcam y ventana" title="${escHtml(camBtnTitle)}">
+            <svg class="ico"><use href="${isCamWindowActive ? '#i-stop' : '#i-camera'}"/></svg>${isCamWindowActive ? 'Detener' : (isVcamHeadless ? 'Ver ventana' : 'Webcam')}
           </button>
-          <button class="btn btn-icon btn-vcam ${isVcamHeadless ? 'btn-danger' : ''}" aria-label="Cámara virtual" title="${vcamBtnTitle}">
+          <button class="btn btn-icon btn-vcam ${isVcamHeadless ? 'btn-danger' : ''}" aria-label="Solo webcam (sin ventana)" title="${escHtml(vcamBtnTitle)}">
             <svg class="ico"><use href="${isVcamHeadless ? '#i-stop' : '#i-vcam'}"/></svg>
           </button>
           ${canEnableWifi ? `
@@ -571,6 +648,32 @@
       const toWifiBtn = card.querySelector('.btn-to-wifi');
       if (toWifiBtn) toWifiBtn.addEventListener('click', () => enableWifiForDevice(dev, toWifiBtn));
       card.querySelector('.btn-more').addEventListener('click', () => openDeviceModal(dev));
+
+      // Eventos de la barra rápida de webcam en vivo
+      const vcamBar = card.querySelector('.vcam-bar');
+      if (vcamBar) {
+        vcamBar.querySelectorAll('.vcam-ctrl').forEach((btn) => {
+          btn.addEventListener('click', () => handleLiveVcamControl(btn.dataset.vc));
+        });
+        const zInput = vcamBar.querySelector('.vcam-zoom-input');
+        const zOut = vcamBar.querySelector('.vcam-zoom-row output');
+        if (zInput) {
+          paintSlider(zInput);
+          zInput.addEventListener('input', () => {
+            paintSlider(zInput);
+            if (zOut) zOut.textContent = `${parseFloat(zInput.value).toFixed(1)}×`;
+          });
+          zInput.addEventListener('change', () => {
+            const val = parseFloat(zInput.value) || 1;
+            if (sliderZoom) {
+              sliderZoom.value = val;
+              paintSlider(sliderZoom);
+            }
+            state.settings.cameraZoom = val;
+            commitSettingsFromUI();
+          });
+        }
+      }
 
       devicesList.appendChild(card);
     });
@@ -746,9 +849,92 @@
     state.vcam.running = false;
     state.vcam.serial = null;
     state.vcam.showWindow = false;
+    state.vcam.paused = false;
+    state.vcam.alwaysOnTop = false;
+    state.vcam.consumerActive = false;
     state.vcam.startedAt = null;
     state.vcam.resolution = null;
     state.vcam.profile = null;
+  }
+
+  async function handleLiveVcamControl(action) {
+    if (!state.vcam.running) return;
+    if (action === 'facing') {
+      const next = (state.settings.cameraFacing || 'front') === 'back' ? 'front' : 'back';
+      state.settings.cameraFacing = next;
+      facingRadios.forEach((r) => { r.checked = r.value === next; });
+      renderOptions(lastCaps);
+      commitSettingsFromUI();
+      renderDeviceCards();
+    } else if (action === 'orient') {
+      const next = state.settings.orientation === 'vertical' ? '0' : 'vertical';
+      state.settings.orientation = next;
+      rotRadios.forEach((r) => { r.checked = r.value === next; });
+      renderOptions(lastCaps);
+      commitSettingsFromUI();
+      renderDeviceCards();
+    } else if (action === 'mirror') {
+      const next = !state.settings.cameraMirror;
+      state.settings.cameraMirror = next;
+      if (chkCameraMirror) chkCameraMirror.checked = next;
+      saveSettings();
+      if (state.vcam.supportsLiveControls && window.api.vcamSetMirror) {
+        const res = await window.api.vcamSetMirror(next);
+        if (res && res.ok) {
+          if (state.vcam.profile) state.vcam.profile.mirror = next;
+          renderDeviceCards();
+          scheduleProfilePreview();
+          return;
+        }
+      }
+      commitSettingsFromUI();
+      renderDeviceCards();
+    } else if (action === 'pause') {
+      if (!window.api.vcamSetPaused) return;
+      const next = !state.vcam.paused;
+      const res = await window.api.vcamSetPaused(next);
+      if (res && res.ok) {
+        state.vcam.paused = !!res.paused;
+        renderDeviceCards();
+        showToast(state.vcam.paused ? 'Webcam en pausa (privacidad)' : 'Webcam reanudada', 'info');
+      } else if (res && res.error) {
+        showToast(res.error, 'warn');
+      }
+    } else if (action === 'torch') {
+      if (chkTorch && chkTorch.disabled) return;
+      const next = !state.settings.cameraTorch;
+      state.settings.cameraTorch = next;
+      if (chkTorch) chkTorch.checked = next;
+      commitSettingsFromUI();
+      renderDeviceCards();
+    } else if (action === 'window') {
+      if (!window.api.vcamSetWindowVisible) return;
+      const next = !state.vcam.showWindow;
+      const res = await window.api.vcamSetWindowVisible(next);
+      if (res && res.ok) {
+        state.vcam.showWindow = !!res.showWindow;
+        renderDeviceCards();
+        showToast(
+          state.vcam.showWindow
+            ? 'Vista previa abierta'
+            : 'Vista previa ocultada · Tu webcam sigue activa en segundo plano',
+          'info'
+        );
+      } else if (res && res.error) {
+        showToast(res.error, 'error');
+      }
+    } else if (action === 'topmost') {
+      if (!window.api.vcamSetAlwaysOnTop) return;
+      const next = !state.vcam.alwaysOnTop;
+      const res = await window.api.vcamSetAlwaysOnTop(next);
+      if (res && res.ok) {
+        state.vcam.alwaysOnTop = !!res.alwaysOnTop;
+        renderDeviceCards();
+        showToast(state.vcam.alwaysOnTop ? 'Ventana fijada siempre encima' : 'Ventana desfijada', 'info');
+      } else if (res && res.error) {
+        showToast(res.error, 'error');
+      }
+    }
   }
 
   async function stopVirtualCam({ silent = false } = {}) {
@@ -828,6 +1014,10 @@
       state.vcam.running = !!status.running;
       state.vcam.serial = status.serial || null;
       state.vcam.showWindow = !!(status.running && status.showWindow);
+      state.vcam.paused = !!(status.running && status.paused);
+      state.vcam.alwaysOnTop = !!(status.running && status.alwaysOnTop);
+      state.vcam.consumerActive = !!(status.running && status.consumerActive);
+      state.vcam.supportsLiveControls = !!status.supportsLiveControls;
       state.vcam.isDriverInstalled = !!status.isDriverInstalled;
       state.vcam.deviceName = status.deviceName || null;
       state.vcam.fps = status.fps || 0;
@@ -865,7 +1055,7 @@
               : 'Usa <b>v4l2loopback</b> en Linux para exponer el teléfono como webcam. Pulsa «Activar v4l2loopback» (pedirá contraseña del sistema).';
           } else {
             hint.innerHTML = complete
-              ? 'Se instala junto con la app. En tus programas de videollamada elige la cámara <b>Unity Video Capture</b>. Usa «Reparar» solo si no aparece.'
+              ? 'Se instala junto con la app. Elige <b>Unity Video Capture</b> en OBS, Discord, Zoom, Meet, Teams o navegador. <small style="color:var(--text-3)">(La app «Cámara» de Windows 11 no lee drivers DirectShow.)</small>'
               : has64
                 ? 'Las apps de 64 bits ya ven la cámara; algunas de 32 bits no. Pulsa «Instalar driver» para completarlo (pedirá permiso de Administrador).'
                 : 'Sin el driver, Zoom, Meet o OBS no verán la cámara del teléfono. Pulsa «Instalar driver» (pedirá permiso de Administrador).';
@@ -881,8 +1071,15 @@
 
   async function toggleCameraWindow(serial) {
     if (vcamBusy) return;
-    if (state.vcam.running && state.vcam.serial === serial && state.vcam.showWindow) {
-      await stopVirtualCam();
+    if (state.vcam.running && state.vcam.serial === serial) {
+      if (state.vcam.showWindow) {
+        await stopVirtualCam();
+      } else if (window.api.vcamSetWindowVisible) {
+        // Abrir la vista previa al instante sin cortar la webcam activa.
+        await handleLiveVcamControl('window');
+      } else {
+        await startVirtualCam(serial, { showWindow: true });
+      }
       return;
     }
     if (state.sessions[serial]?.mode === 'camera') {
@@ -901,8 +1098,15 @@
 
   async function toggleVirtualCam(serial) {
     if (vcamBusy) return;
-    if (state.vcam.running && state.vcam.serial === serial && !state.vcam.showWindow) {
-      await stopVirtualCam();
+    if (state.vcam.running && state.vcam.serial === serial) {
+      if (!state.vcam.showWindow) {
+        await stopVirtualCam();
+      } else if (window.api.vcamSetWindowVisible) {
+        // Ocultar la vista previa en 0 ms manteniendo la webcam viva.
+        await handleLiveVcamControl('window');
+      } else {
+        await startVirtualCam(serial, { showWindow: false });
+      }
       return;
     }
 
@@ -2166,13 +2370,68 @@
         state.vcam.fps = stats.fps;
         state.vcam.decodedFps = stats.decodedFps;
         state.vcam.dropped = stats.dropped;
-        // Actualizar los fps en sitio (Dispositivos y En uso) sin reconstruir las tarjetas.
+        if (typeof stats.consumerActive === 'boolean' && stats.consumerActive !== state.vcam.consumerActive) {
+          state.vcam.consumerActive = stats.consumerActive;
+          renderDeviceCards();
+        }
+        // Actualizar los fps en sitio sin reconstruir las tarjetas.
         const text = `${stats.fps ? stats.fps : '—'} fps`;
         const title = `Decodificados: ${stats.decodedFps ?? '—'} fps · Descartados (2 s): ${stats.dropped ?? '—'}`;
         $$('.vcam-fps').forEach((el) => {
           el.textContent = text;
           el.title = title;
         });
+      });
+    }
+
+    if (window.api.onVcamState) {
+      window.api.onVcamState((st) => {
+        if (!st || !state.vcam.running) return;
+        if (typeof st.showWindow === 'boolean') state.vcam.showWindow = st.showWindow;
+        if (typeof st.paused === 'boolean') state.vcam.paused = st.paused;
+        if (typeof st.alwaysOnTop === 'boolean') state.vcam.alwaysOnTop = st.alwaysOnTop;
+        if (typeof st.consumerActive === 'boolean') state.vcam.consumerActive = st.consumerActive;
+        if (typeof st.mirror === 'boolean') {
+          state.settings.cameraMirror = st.mirror;
+          if (chkCameraMirror) chkCameraMirror.checked = st.mirror;
+          if (state.vcam.profile) state.vcam.profile.mirror = st.mirror;
+          saveSettings();
+        }
+        renderDeviceCards();
+        renderSessionsUI();
+        if (st.reason === 'hidden_consumer_active') {
+          showToast('Vista previa ocultada · Tu webcam sigue activa en segundo plano', 'info');
+        }
+      });
+    }
+
+    if (window.api.onVcamAction) {
+      window.api.onVcamAction((ev) => {
+        if (!ev || !ev.action) return;
+        if (ev.action === 'mirror' && typeof ev.value === 'boolean') {
+          state.settings.cameraMirror = ev.value;
+          if (chkCameraMirror) chkCameraMirror.checked = ev.value;
+          if (state.vcam.profile) state.vcam.profile.mirror = ev.value;
+          saveSettings();
+          renderDeviceCards();
+        } else if (ev.action === 'switch_facing') {
+          handleLiveVcamControl('facing');
+        } else if (ev.action === 'toggle_orientation') {
+          handleLiveVcamControl('orient');
+        } else if (ev.action === 'toggle_torch') {
+          handleLiveVcamControl('torch');
+        }
+      });
+    }
+
+    if (window.api.onHiddenToTray) {
+      let trayNoticeShown = false;
+      window.api.onHiddenToTray(() => {
+        if (!trayNoticeShown) {
+          trayNoticeShown = true;
+          // Se verá brevemente si el usuario vuelve a abrir la ventana o como constancia.
+          console.info('[tray] Ventana oculta en la bandeja porque hay una sesión activa.');
+        }
       });
     }
 

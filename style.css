@@ -468,8 +468,113 @@ h1 {
   gap: var(--s2);
 }
 
-.actions .btn-primary, .actions .btn-danger:not(.btn-icon) {
+.actions .btn-primary, .actions .btn-danger:not(.btn-icon), .actions .btn-cam {
   flex: 1;
+}
+
+.actions .btn-cam {
+  padding: 0 var(--s3);
+}
+
+/* Barra de controles en vivo para webcam activa */
+.vcam-bar {
+  display: grid;
+  gap: var(--s2);
+  padding: var(--s2) var(--s3);
+  border-radius: var(--r-sm);
+  background: var(--bg-inset);
+  border: 1px solid var(--line);
+}
+
+.vcam-ctrls {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+.vcam-ctrl {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  height: 28px;
+  padding: 0 9px;
+  border-radius: 6px;
+  border: 1px solid var(--line);
+  background: var(--bg-card);
+  color: var(--text-2);
+  font-size: 11.5px;
+  font-weight: 500;
+  cursor: pointer;
+  transition: background var(--t-fast), border-color var(--t-fast), color var(--t-fast);
+}
+
+.vcam-ctrl .ico {
+  width: 13px;
+  height: 13px;
+}
+
+.vcam-ctrl:hover:not(:disabled) {
+  background: var(--accent-dim);
+  border-color: var(--line-strong);
+  color: var(--text);
+}
+
+.vcam-ctrl.is-on {
+  background: var(--accent-dim);
+  border-color: var(--accent);
+  color: var(--accent);
+}
+
+.vcam-ctrl.is-warn {
+  background: rgba(245, 158, 11, 0.14);
+  border-color: rgba(245, 158, 11, 0.55);
+  color: var(--warn);
+}
+
+.vcam-ctrl:disabled {
+  opacity: 0.4;
+  cursor: not-allowed;
+}
+
+.vcam-zoom-row {
+  display: flex;
+  align-items: center;
+  gap: var(--s2);
+  font-size: 11.5px;
+  color: var(--text-2);
+}
+
+.vcam-zoom-row input[type="range"] {
+  flex: 1;
+  min-width: 80px;
+}
+
+.vcam-zoom-row output {
+  min-width: 34px;
+  text-align: right;
+  color: var(--accent);
+  font-size: 11.5px;
+}
+
+.vcam-bar-tip {
+  font-size: 11px;
+  color: var(--text-3);
+  line-height: 1.35;
+}
+
+.live-strip.is-paused {
+  background: rgba(245, 158, 11, 0.10);
+  border-color: rgba(245, 158, 11, 0.35);
+}
+
+.live-strip.is-paused .tag {
+  color: var(--warn);
+}
+
+.live-strip.is-paused .led {
+  background: var(--warn);
+  box-shadow: 0 0 0 3px rgba(245, 158, 11, 0.25);
+  animation: none;
 }
 
 /* streaming: el único elemento "vivo" de la pantalla */
