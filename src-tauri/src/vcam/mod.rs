@@ -14,6 +14,7 @@ pub struct VcamTraySnapshot {
     pub paused: bool,
     pub consumer_active: bool,
     pub supports_live_controls: bool,
+    pub mf_active: bool,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -135,6 +136,8 @@ pub(crate) fn build_v4l2_scrcpy_args(
 
 #[cfg(target_os = "windows")]
 mod preview_win;
+#[cfg(target_os = "windows")]
+pub(crate) mod win_mf;
 #[cfg(target_os = "windows")]
 mod win;
 #[cfg(target_os = "windows")]

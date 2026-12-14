@@ -57,7 +57,7 @@ function copyDirClean(from, to) {
 fs.copyFileSync(exeSrc, path.join(portableDir, 'scrcpy-gui.exe'));
 copyDirClean(scrcpyDir, path.join(portableDir, 'vendor', 'scrcpy'));
 
-for (const dll of ['UnityCaptureFilter64.dll', 'UnityCaptureFilter32.dll']) {
+for (const dll of ['ScrcpyVirtualCamMF64.dll', 'UnityCaptureFilter64.dll', 'UnityCaptureFilter32.dll']) {
   const src = path.join(root, 'vendor', dll);
   if (fs.existsSync(src)) {
     fs.copyFileSync(src, path.join(portableDir, 'vendor', dll));

@@ -5,7 +5,10 @@
 ; regsvr32 de 32 bits detecta la DLL de 64 bits y delega en el de 64 bits.
 
 !macro NSIS_HOOK_POSTINSTALL
-  DetailPrint "Registrando la cámara virtual (Unity Video Capture)..."
+  DetailPrint "Registrando cámara virtual de Windows 11 (scrcpy Camera)..."
+  IfFileExists "$INSTDIR\vendor\ScrcpyVirtualCamMF64.dll" 0 +2
+    ExecWait '"$WINDIR\System32\regsvr32.exe" /s "$INSTDIR\vendor\ScrcpyVirtualCamMF64.dll"'
+  DetailPrint "Registrando driver DirectShow de compatibilidad (Unity Video Capture)..."
   IfFileExists "$INSTDIR\vendor\UnityCaptureFilter64.dll" 0 +2
     ExecWait '"$WINDIR\System32\regsvr32.exe" /s "$INSTDIR\vendor\UnityCaptureFilter64.dll"'
   IfFileExists "$INSTDIR\vendor\UnityCaptureFilter32.dll" 0 +2
@@ -13,7 +16,9 @@
 !macroend
 
 !macro NSIS_HOOK_PREUNINSTALL
-  DetailPrint "Quitando la cámara virtual (Unity Video Capture)..."
+  DetailPrint "Quitando la cámara virtual..."
+  IfFileExists "$INSTDIR\vendor\ScrcpyVirtualCamMF64.dll" 0 +2
+    ExecWait '"$WINDIR\System32\regsvr32.exe" /u /s "$INSTDIR\vendor\ScrcpyVirtualCamMF64.dll"'
   IfFileExists "$INSTDIR\vendor\UnityCaptureFilter64.dll" 0 +2
     ExecWait '"$WINDIR\System32\regsvr32.exe" /u /s "$INSTDIR\vendor\UnityCaptureFilter64.dll"'
   IfFileExists "$INSTDIR\vendor\UnityCaptureFilter32.dll" 0 +2

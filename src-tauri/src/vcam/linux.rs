@@ -290,6 +290,7 @@ impl VcamManager {
             paused: false,
             consumer_active: false,
             supports_live_controls: false,
+            mf_active: false,
         }
     }
 

@@ -149,8 +149,20 @@ pub async fn run_diagnostics(vcam: State<'_, VcamManager>) -> Result<serde_json:
     let vcam_st = vcam.get_status().await;
     #[cfg(target_os = "windows")]
     {
-        let (status, detail, hint) = if vcam_st.is_driver_installed && vcam_st.is_driver32_installed {
-            ("ok", "Unity Video Capture (64 y 32 bits)", None)
+        let mf_ready = crate::vcam::win_mf::is_available();
+        let mf_os = crate::vcam::win_mf::is_os_supported();
+        let (status, detail, hint) = if mf_ready {
+            ("ok", "scrcpy Camera (Windows 11 Media Foundation) + Unity Video Capture", None)
+        } else if vcam_st.is_driver_installed && vcam_st.is_driver32_installed {
+            if mf_os {
+                (
+                    "warn",
+                    "Unity Video Capture activo (falta registrar scrcpy Camera Win11)",
+                    Some("Pulsa «Reparar driver» en Ajustes › Cámara virtual para activar «scrcpy Camera» en la app Cámara de Windows 11 y Teams."),
+                )
+            } else {
+                ("ok", "Unity Video Capture (64 y 32 bits)", None)
+            }
         } else if vcam_st.is_driver_installed {
             ("warn", "Solo 64 bits instalado", Some("Pulsa «Instalar driver» en Ajustes para apps de 32 bits."))
         } else {

@@ -608,7 +608,7 @@
 
       const vcamDisplayName = state.platform === 'linux'
         ? (state.vcam.deviceName || 'v4l2loopback')
-        : 'Unity Video Capture';
+        : (state.vcam.deviceName || 'Unity Video Capture');
       const liveTag = showVcamStrip
         ? (isVcamPaused ? 'En pausa' : (isVcamWindow ? 'Cámara + Webcam' : 'Webcam activa'))
         : 'En vivo';
@@ -686,7 +686,7 @@
           <div class="vcam-bar-tip">
             ${state.platform === 'linux'
               ? `Elige <b>${escHtml(vcamDisplayName)}</b> en OBS, Discord, Zoom o navegador.`
-              : `Elige <b>Unity Video Capture</b> en Discord, OBS, Zoom o navegador${isVcamWindow ? ' · clic derecho en «scrcpy Cámara» para atajos.' : '.'}`}
+              : `Elige <b>${escHtml(vcamDisplayName)}</b> en Cámara, Teams, Discord, OBS, Zoom o navegador${isVcamWindow ? ' · clic derecho en «scrcpy Cámara» para atajos.' : '.'}`}
           </div>
         </div>
       ` : '';
@@ -1254,7 +1254,7 @@
         renderSessionsUI();
         const vcamName = state.platform === 'linux'
           ? (state.vcam.deviceName || 'v4l2loopback')
-          : 'Unity Video Capture';
+          : (state.vcam.deviceName || 'Unity Video Capture');
         const label = showWindow
           ? `Cámara lista (también webcam «${vcamName}»)`
           : `Cámara virtual activa en «${vcamName}»`;
@@ -1317,11 +1317,14 @@
               ? `Dispositivo virtual detectado: <b>${escHtml(status.deviceName || 'v4l2loopback')}</b>. Elígelo en OBS, Zoom, Meet o Discord.`
               : 'Usa <b>v4l2loopback</b> en Linux para exponer el teléfono como webcam. Pulsa «Activar v4l2loopback» (pedirá contraseña del sistema).';
           } else {
-            hint.innerHTML = complete
-              ? 'Se instala junto con la app. Elige <b>Unity Video Capture</b> en OBS, Discord, Zoom, Meet, Teams o navegador. <small style="color:var(--text-3)">(La app «Cámara» de Windows 11 no lee drivers DirectShow.)</small>'
-              : has64
-                ? 'Las apps de 64 bits ya ven la cámara; algunas de 32 bits no. Pulsa «Instalar driver» para completarlo (pedirá permiso de Administrador).'
-                : 'Sin el driver, Zoom, Meet o OBS no verán la cámara del teléfono. Pulsa «Instalar driver» (pedirá permiso de Administrador).';
+            const hasMf = status.deviceName === 'scrcpy Camera';
+            hint.innerHTML = hasMf
+              ? 'Cámara nativa de Windows 11 activa: elige <b>scrcpy Camera</b> en cualquier app (Cámara de Windows, Teams, WhatsApp, Discord, OBS, Zoom, navegador). También alimenta <b>Unity Video Capture</b> por compatibilidad.'
+              : complete
+                ? 'Se instala junto con la app. Elige <b>Unity Video Capture</b> en OBS, Discord, Zoom, Meet, Teams o navegador. <small style="color:var(--text-3)">(En Windows 11, pulsa «Reparar driver» para activar «scrcpy Camera» en la app Cámara nativa.)</small>'
+                : has64
+                  ? 'Las apps de 64 bits ya ven la cámara; algunas de 32 bits no. Pulsa «Instalar driver» para completarlo (pedirá permiso de Administrador).'
+                  : 'Sin el driver, Zoom, Meet o OBS no verán la cámara del teléfono. Pulsa «Instalar driver» (pedirá permiso de Administrador).';
           }
         }
       }

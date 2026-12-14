@@ -4,6 +4,29 @@ Todos los cambios notables de **scrcpy GUI** se documentan aquí.
 Formato basado en [Keep a Changelog](https://keepachangelog.com/es-ES/1.1.0/).
 Versionado: [SemVer](https://semver.org/lang/es/).
 
+## [2.2.0] — 2026-12-14
+
+### Añadido — Bloque 1 (Experiencia Webcam Pro)
+- **Controles rápidos en vivo sobre la tarjeta del dispositivo:** cambia **Frontal/Trasera**, **Horizontal/Vertical**, **Espejo**, **Pausa/Privacidad**, **Linterna**, **Ocultar/Ver ventana**, **Fijar siempre encima** y **Zoom** sin salir de *Dispositivos*.
+- **Espejo, pausa y mostrar/ocultar ventana en 0 ms (sin cortar la webcam):** en Windows el efecto espejo y la pantalla oscura de privacidad se procesan al vuelo sobre el buffer RGBA, y ocultar/mostrar `scrcpy Cámara` mantiene viva la transmisión en Discord, OBS, Zoom o Teams.
+- **Ventana `scrcpy Cámara` interactiva (Windows):** clic derecho para menú contextual completo, doble clic / `F` / `F11` para pantalla completa, atajos (`T`, `M`, `P`, `C`, `O`, `L`, `H`) y cierre inteligente con `X` (oculta la vista previa si una app externa está usando la webcam, o detiene la cámara si nadie la usa).
+- **Bandeja del sistema dinámica:** muestra si la webcam está activa, en uso o en pausa, y permite mostrar/ocultar la vista previa, pausar/reanudar o detener sesiones desde el tray.
+- **Botones claros en la tarjeta:** **Pantalla** y **Webcam** ahora llevan etiqueta visible y muestran el nombre real de la cámara virtual elegible.
+
+### Añadido — Bloque 2 (Experiencia Pantalla Pro)
+- **Audio del teléfono activado por defecto (interruptor en positivo):** reproduce el sonido de tu Android en el PC al abrir *Pantalla* (Android 11+).
+- **«Ventana siempre encima» (`--always-on-top`):** disponible en *Ajustes* y con 1 clic en la barra rápida de la sesión.
+- **Capturas PNG y grabación MP4 en 1 clic:** botones **Captura** (guarda en *Imágenes › scrcpy GUI*) y **Grabar** (guarda en *Vídeos › scrcpy GUI* con finalización limpia de MP4 vía `WM_CLOSE`/`SIGINT`) con botón *Abrir carpeta* en el aviso.
+- **Enviar archivo o instalar APK + guía rápida de atajos:** selector nativo para enviar archivos a `/sdcard/Download/` (con aviso a Galería) o instalar `.apk` (`adb install -r`), además de modal con todos los atajos de `scrcpy`.
+
+### Añadido — Bloque 3 (Primera vez sin fricción)
+- **Diagnóstico rápido en 1 clic:** comprueba `ADB`, `scrcpy`, driver de webcam, `FFmpeg` / sesión gráfica y dispositivos, con guía por marca (Xiaomi/MIUI *Ajustes de seguridad*, Samsung, cable USB, Linux) y botón *Copiar resumen*.
+- **Auto-reconexión inteligente por Wi-Fi (Android 11+ mDNS):** opción para reconectar automáticamente teléfonos ya vinculados al detectarlos en la red.
+- **Comprobación discreta de actualizaciones al iniciar** e **idioma automático Español / English** en *Ajustes*.
+
+### Añadido — Bloque 4 (Salto técnico Windows 11)
+- **Cámara virtual nativa de Windows 11 (`scrcpy Camera` vía `MFCreateVirtualCamera`):** nuevo servidor COM Media Foundation (`ScrcpyVirtualCamMF64.dll`, CRT estático, `NV12`/`RGB32`, Named Pipe seguro Session 0 ↔ Session 1) registrado automáticamente por el instalador y *Reparar driver*. Ahora funciona en **todas** las apps de Windows 11 (app **Cámara** nativa, Microsoft Teams nuevo, WhatsApp Desktop, OBS, Discord, Zoom y navegadores), manteniendo respaldo automático dual con **Unity Video Capture** en Windows 10 y apps DirectShow.
+
 ## [2.1.8] — 2026-12-14
 
 ### Cambiado

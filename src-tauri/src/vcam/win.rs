@@ -30,6 +30,7 @@ use crate::profile::{
 };
 use crate::decoder;
 use super::preview_win::{PreviewAction, PreviewMenuState, PreviewWindow};
+use super::win_mf::{self, MfVirtualCamSession};
 use super::{VcamStatus, VcamTraySnapshot};
 
 const LOG_CAP: usize = 16 * 1024;
@@ -331,6 +332,7 @@ const TRAY_RUNNING: u8 = 1 << 0;
 const TRAY_WINDOW: u8 = 1 << 1;
 const TRAY_PAUSED: u8 = 1 << 2;
 const TRAY_CONSUMER: u8 = 1 << 3;
+const TRAY_MF: u8 = 1 << 4;
 
 struct ActiveVcamSession {
     generation: u64,
@@ -347,6 +349,8 @@ struct ActiveVcamSession {
     done: watch::Receiver<bool>,
     /// Ventana nativa `scrcpy Cámara` (puede abrirse/ocultarse en 0 ms sin cortar la webcam).
     preview: PreviewSlot,
+    /// Cámara virtual Windows 11 Media Foundation («scrcpy Camera»), conservada en reinicios.
+    mf_vcam: Option<Arc<MfVirtualCamSession>>,
     /// Controles instantáneos sobre el pipeline RGBA (0 ms, sin reiniciar scrcpy-server).
     live_mirror: Arc<AtomicBool>,
     live_paused: Arc<AtomicBool>,
@@ -547,7 +551,7 @@ async fn reconnect_task(
                 cancelled(&app, &mut preview);
                 return;
             }
-            match mgr.start_inner(serial.clone(), request.clone(), app.clone(), None, preview.clone()).await {
+            match mgr.start_inner(serial.clone(), request.clone(), app.clone(), None, preview.clone(), None).await {
                 Ok(p) => {
                     {
                         let mut st = mgr.state.lock().await;
@@ -608,6 +612,7 @@ fn schedule_fps_fallback(
             app.clone(),
             Some(started_at_ms),
             preview.clone(),
+            None,
         ))
         .await
         {
@@ -641,7 +646,7 @@ struct StartBundle {
     dec: decoder::Decoder,
     sock: std::net::TcpStream,
     sock_ctl: std::net::TcpStream,
-    sender: UnityCaptureSender,
+    sender: Option<UnityCaptureSender>,
 }
 
 impl VcamManager {
@@ -666,6 +671,9 @@ impl VcamManager {
                 if s.consumer_active.load(Ordering::Relaxed) {
                     f |= TRAY_CONSUMER;
                 }
+                if s.mf_vcam.is_some() {
+                    f |= TRAY_MF;
+                }
                 f
             }
             None => 0,
@@ -681,6 +689,7 @@ impl VcamManager {
             paused: f & TRAY_PAUSED != 0,
             consumer_active: f & TRAY_CONSUMER != 0,
             supports_live_controls: true,
+            mf_active: f & TRAY_MF != 0,
         }
     }
 
@@ -968,15 +977,21 @@ impl VcamManager {
     }
 
     pub fn is_driver_installed() -> bool {
-        Self::driver_registered(64)
+        win_mf::is_available() || Self::driver_registered(64)
     }
 
     pub async fn get_status(&self) -> VcamStatus {
-        let (driver_installed, driver32_installed) = tokio::task::spawn_blocking(|| {
-            (Self::driver_registered(64), Self::driver_registered(32))
+        let (mf_ready, driver_installed, driver32_installed) = tokio::task::spawn_blocking(|| {
+            (win_mf::is_available(), Self::driver_registered(64), Self::driver_registered(32))
         })
         .await
-        .unwrap_or((false, false));
+        .unwrap_or((false, false, false));
+        let any_driver = mf_ready || driver_installed;
+        let device_name = if mf_ready {
+            Some(win_mf::MF_VCAM_FRIENDLY_NAME.to_string())
+        } else {
+            None
+        };
         let st = self.state.lock().await;
         match st.session {
             Some(ref sess) => {
@@ -988,9 +1003,13 @@ impl VcamManager {
                     always_on_top: sess.live_topmost.load(Ordering::Relaxed),
                     consumer_active: sess.consumer_active.load(Ordering::Relaxed),
                     supports_live_controls: true,
-                    is_driver_installed: driver_installed,
-                    is_driver32_installed: driver32_installed,
-                    device_name: None,
+                    is_driver_installed: any_driver,
+                    is_driver32_installed: mf_ready || driver32_installed,
+                    device_name: if sess.mf_vcam.is_some() {
+                        Some(win_mf::MF_VCAM_FRIENDLY_NAME.to_string())
+                    } else {
+                        device_name
+                    },
                     serial: Some(sess.serial.clone()),
                     resolution: Some(format!("{w}x{h}")),
                     fps: Some(sess.profile.fps),
@@ -1006,9 +1025,9 @@ impl VcamManager {
                 always_on_top: false,
                 consumer_active: false,
                 supports_live_controls: true,
-                is_driver_installed: driver_installed,
-                is_driver32_installed: driver32_installed,
-                device_name: None,
+                is_driver_installed: any_driver,
+                is_driver32_installed: mf_ready || driver32_installed,
+                device_name,
                 serial: None,
                 resolution: None,
                 fps: None,
@@ -1227,15 +1246,9 @@ impl VcamManager {
             }
         };
 
-        // 5. Memoria compartida DirectShow.
-        let sender = match UnityCaptureSender::new() {
-            Ok(s) => s,
-            Err(e) => {
-                let _ = server.kill().await;
-                cleanup_fwd().await;
-                return Err((e, Some(Box::new(prof))));
-            }
-        };
+        // 5. Memoria compartida DirectShow (compatibilidad Windows 10 y apps DirectShow).
+        // Si Windows 11 Media Foundation está activo, Unity Capture es opcional.
+        let sender = UnityCaptureSender::new().ok();
 
         Ok(StartBundle {
             prof,
@@ -1256,7 +1269,7 @@ impl VcamManager {
         request: ProfileRequest,
         app: AppHandle,
     ) -> Result<ResolvedProfile, String> {
-        self.start_inner(serial, request, app, None, None).await
+        self.start_inner(serial, request, app, None, None, None).await
     }
 
     async fn start_inner(
@@ -1266,6 +1279,7 @@ impl VcamManager {
         app: AppHandle,
         keep_started_at: Option<u64>,
         keep_preview: Option<Arc<PreviewWindow>>,
+        keep_mf: Option<Arc<MfVirtualCamSession>>,
     ) -> Result<ResolvedProfile, String> {
         let cancel_start = Arc::new(AtomicBool::new(false));
         {
@@ -1294,6 +1308,35 @@ impl VcamManager {
                 return Err(e);
             }
         };
+
+        // Activar (o conservar en reinicio) la cámara virtual nativa de Windows 11 ("scrcpy Camera").
+        let mf_vcam: Option<Arc<MfVirtualCamSession>> = match keep_mf {
+            Some(existing) => Some(existing),
+            None => tokio::task::spawn_blocking(|| {
+                if win_mf::is_available() {
+                    MfVirtualCamSession::start(win_mf::MF_VCAM_FRIENDLY_NAME)
+                        .ok()
+                        .map(Arc::new)
+                } else {
+                    None
+                }
+            })
+            .await
+            .ok()
+            .flatten(),
+        };
+
+        if mf_vcam.is_none() && bundle.sender.is_none() {
+            let mut st = self.state.lock().await;
+            if st.starting.as_ref().is_some_and(|c| Arc::ptr_eq(c, &cancel_start)) {
+                st.starting = None;
+            }
+            self.sync_active(&st);
+            drop(st);
+            let _ = bundle.server.kill().await;
+            let _ = run_adb(&bundle.adb_path, &["-s", &serial, "forward", "--remove", &bundle.fwd_local]).await;
+            return Err("No se pudo abrir ningún canal de cámara virtual (repara el driver en Ajustes)".into());
+        }
 
         let stop = Arc::new(Notify::new());
         let live_mirror = Arc::new(AtomicBool::new(bundle.prof.mirror));
@@ -1363,6 +1406,7 @@ impl VcamManager {
                 quiet: quiet.clone(),
                 done: done_rx,
                 preview: preview_slot.clone(),
+                mf_vcam: mf_vcam.clone(),
                 live_mirror: live_mirror.clone(),
                 live_paused: live_paused.clone(),
                 live_topmost: live_topmost.clone(),
@@ -1391,6 +1435,7 @@ impl VcamManager {
         let prof_for_sup = prof.clone();
         let preview_w = preview_slot.clone();
         let preview_sup = preview_slot;
+        let mf_w = mf_vcam;
         let tray_flags_w = self.tray_flags.clone();
         tokio::spawn(async move {
             // Hilo dedicado: socket -> decodificar -> RGBA (+ espejo/pausa en vivo) -> Unity + vista previa.
@@ -1422,10 +1467,21 @@ impl VcamManager {
                         rgba
                     };
 
-                    if sender.send_frame(w as i32, h as i32, frame) {
+                    let mut ok_any = false;
+                    if let Some(ref mf) = mf_w {
+                        mf.push_frame(w, h, frame);
+                        ok_any = true;
+                    }
+                    if let Some(ref mut s) = sender
+                        && s.send_frame(w as i32, h as i32, frame)
+                    {
+                        ok_any = true;
+                    }
+                    if ok_any {
                         sent += 1;
                     }
-                    let consumer_now = sender.is_consumer_active();
+                    let consumer_now = sender.as_ref().is_some_and(|s| s.is_consumer_active())
+                        || mf_w.as_ref().is_some_and(|m| m.is_consumer_active());
                     consumer_active.store(consumer_now, Ordering::Relaxed);
                     if consumer_now != prev_consumer {
                         prev_consumer = consumer_now;
@@ -1472,6 +1528,7 @@ impl VcamManager {
                 });
                 // Liberar la memoria compartida aquí (un reinicio la recrea).
                 drop(sender);
+                drop(mf_w);
                 drop(dec);
                 res
             });
@@ -1605,7 +1662,7 @@ impl VcamManager {
         throttle: u8,
         app: AppHandle,
     ) -> Result<ResolvedProfile, String> {
-        let (mut request, mut done, started_at, preview) = {
+        let (mut request, mut done, started_at, preview, mf_vcam) = {
             let mut st = self.state.lock().await;
             let Some(sess) = st.session.take_if(|s| s.serial == serial) else {
                 return Err("No hay cámara virtual activa en ese teléfono".into());
@@ -1618,11 +1675,11 @@ impl VcamManager {
             req.show_window = keep_window;
             req.always_on_top = Some(keep_topmost);
             let pv = sess.preview.lock().unwrap().take();
-            (req, sess.done, sess.started_at, pv)
+            (req, sess.done, sess.started_at, pv, sess.mf_vcam)
         };
         let _ = tokio::time::timeout(Duration::from_secs(6), done.wait_for(|d| *d)).await;
         request.throttle = Some(throttle);
-        match self.start_inner(serial.to_string(), request, app.clone(), Some(started_at), preview.clone()).await {
+        match self.start_inner(serial.to_string(), request, app.clone(), Some(started_at), preview.clone(), mf_vcam).await {
             Ok(p) => Ok(p),
             Err(e) => {
                 if let Some(pv) = preview {
@@ -1762,16 +1819,22 @@ fn should_retry_vcam_compatible(err: &str) -> bool {
         || low.contains("mediacodec")
 }
 
-/// Script de PowerShell que registra en silencio los filtros de 64 y 32 bits.
+/// Script de PowerShell que registra en silencio el servidor COM de Windows 11
+/// (`ScrcpyVirtualCamMF64.dll`) y los filtros DirectShow de 64 y 32 bits.
 fn driver_register_script(vendor: &std::path::Path) -> String {
     let quote = |p: &std::path::Path| format!("'{}'", p.to_string_lossy().replace('\'', "''"));
+    let dll_mf = vendor.join("ScrcpyVirtualCamMF64.dll");
     let dll64 = vendor.join("UnityCaptureFilter64.dll");
     let dll32 = vendor.join("UnityCaptureFilter32.dll");
-    let mut script = format!(r#"& "$env:windir\System32\regsvr32.exe" /s {}"#, quote(&dll64));
-    if dll32.is_file() {
-        script += &format!(r#"; & "$env:windir\SysWOW64\regsvr32.exe" /s {}"#, quote(&dll32));
+    let mut parts: Vec<String> = Vec::new();
+    if dll_mf.is_file() {
+        parts.push(format!(r#"& "$env:windir\System32\regsvr32.exe" /s {}"#, quote(&dll_mf)));
     }
-    script
+    parts.push(format!(r#"& "$env:windir\System32\regsvr32.exe" /s {}"#, quote(&dll64)));
+    if dll32.is_file() {
+        parts.push(format!(r#"& "$env:windir\SysWOW64\regsvr32.exe" /s {}"#, quote(&dll32)));
+    }
+    parts.join("; ")
 }
 
 #[cfg(test)]

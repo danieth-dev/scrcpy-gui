@@ -42,7 +42,13 @@ fn build_tray_menu(app: &AppHandle) -> tauri::Result<(Menu<tauri::Wry>, String)>
             if vcam.paused {
                 "● Webcam en pausa (privacidad)"
             } else if vcam.consumer_active {
-                "● Webcam en uso (Unity Video Capture)"
+                if vcam.mf_active {
+                    "● Webcam en uso (scrcpy Camera)"
+                } else {
+                    "● Webcam en uso (Unity Video Capture)"
+                }
+            } else if vcam.mf_active {
+                "● Webcam activa (scrcpy Camera)"
             } else if cfg!(target_os = "windows") {
                 "● Webcam activa (Unity Video Capture)"
             } else {
