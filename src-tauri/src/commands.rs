@@ -205,11 +205,17 @@ pub async fn vcam_start(
     if level > 0 {
         req.throttle = Some(level);
     }
+    let show_window = req.show_window;
     match vcam.start(serial.clone(), req, app.clone()).await {
         Ok(profile) => {
             let started_at = vcam.active_started_at().await;
             monitor.ensure(serial, level, app).await;
-            Ok(serde_json::json!({ "ok": true, "profile": profile, "startedAt": started_at }))
+            Ok(serde_json::json!({
+                "ok": true,
+                "profile": profile,
+                "startedAt": started_at,
+                "showWindow": show_window
+            }))
         }
         Err(e) => Ok(serde_json::json!({ "ok": false, "error": e })),
     }
@@ -257,7 +263,7 @@ pub async fn device_profile(
 
 #[tauri::command]
 pub async fn vcam_stop(vcam: State<'_, VcamManager>) -> Result<serde_json::Value, String> {
-    let _ = vcam.stop().await;
+    vcam.stop_and_wait(std::time::Duration::from_secs(4)).await;
     Ok(serde_json::json!({ "ok": true }))
 }
 

@@ -4,6 +4,13 @@ Todos los cambios notables de **scrcpy GUI** se documentan aquí.
 Formato basado en [Keep a Changelog](https://keepachangelog.com/es-ES/1.1.0/).
 Versionado: [SemVer](https://semver.org/lang/es/).
 
+## [2.1.7] — 2026-12-14
+
+### Añadido
+- **«Cámara en ventana» ahora también funciona como webcam al mismo tiempo:** desde una sola transmisión de la cámara Android, abrir **Cámara en ventana** muestra la vista previa en su ventana `scrcpy Cámara` y alimenta simultáneamente la cámara virtual del sistema (**Unity Video Capture** en Windows / **`v4l2loopback`** en Linux) para OBS, Discord, Zoom, Meet, Teams y navegadores.
+- **Ventana nativa Win32 de vista previa (`scrcpy Cámara`) en Windows:** barra de título oscura nativa, relación de aspecto exacta (horizontal 16:9 y vertical 9:16), redimensionado automático al cambiar de orientación, actualización en vivo al tocar Ajustes (Frontal/Trasera, Vertical, Espejo, Zoom, Linterna, Resolución) sin cerrar la ventana y envío sin bloqueo para no afectar los FPS de la webcam.
+- **Cambio fluido entre modos y respaldo automático:** el botón **Cámara virtual** sigue funcionando en segundo plano sin ventana; cambiar entre **Cámara en ventana** y **Cámara virtual** libera la cámara limpiamente antes de relanzar, y si aún no hay driver virtual instalado, **Cámara en ventana** usa la ventana clásica de `scrcpy`.
+
 ## [2.1.6] — 2026-12-07
 
 ### Corregido (Linux / AppImage)

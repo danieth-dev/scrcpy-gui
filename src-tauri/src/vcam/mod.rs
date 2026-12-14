@@ -9,6 +9,9 @@ use crate::profile::ResolvedProfile;
 #[derive(Debug, Clone, Serialize)]
 pub struct VcamStatus {
     pub running: bool,
+    /// true si la sesión activa muestra también la ventana `scrcpy Cámara`.
+    #[serde(rename = "showWindow")]
+    pub show_window: bool,
     #[serde(rename = "isDriverInstalled")]
     pub is_driver_installed: bool,
     /// Filtro de 32 bits en Windows (en Linux siempre true).
@@ -50,15 +53,21 @@ pub(crate) fn build_v4l2_scrcpy_args(
     prof: &ResolvedProfile,
     scrcpy_ver: (u32, u32),
     compatible: bool,
+    show_window: bool,
 ) -> Vec<String> {
     let mut args = vec![
         "-s".to_string(),
         serial.to_string(),
         "--video-source=camera".to_string(),
         "--no-audio".to_string(),
-        "--no-window".to_string(),
         format!("--v4l2-sink={v4l2_sink}"),
     ];
+    if show_window {
+        args.push("--window-title".to_string());
+        args.push("scrcpy Cámara".to_string());
+    } else {
+        args.push("--no-window".to_string());
+    }
     if let Some(ref id) = prof.camera_id {
         args.push(format!("--camera-id={id}"));
     } else {
@@ -99,6 +108,8 @@ pub(crate) fn build_v4l2_scrcpy_args(
     args
 }
 
+#[cfg(target_os = "windows")]
+mod preview_win;
 #[cfg(target_os = "windows")]
 mod win;
 #[cfg(target_os = "windows")]
@@ -156,7 +167,7 @@ mod tests {
             verified: true,
             throttle: 0,
         };
-        let args = build_v4l2_scrcpy_args("SER123", "/dev/video10", &prof, (4, 1), false);
+        let args = build_v4l2_scrcpy_args("SER123", "/dev/video10", &prof, (4, 1), false, false);
         assert!(args.contains(&"--no-window".to_string()));
         assert!(args.contains(&"--v4l2-sink=/dev/video10".to_string()));
         assert!(args.contains(&"--camera-id=1".to_string()));
@@ -165,7 +176,12 @@ mod tests {
         assert!(args.contains(&"--capture-orientation=flip90".to_string()));
         assert!(args.contains(&"--video-encoder=c2.android.hevc.encoder".to_string()));
 
-        let compat = build_v4l2_scrcpy_args("SER123", "/dev/video10", &prof, (3, 1), true);
+        let windowed = build_v4l2_scrcpy_args("SER123", "/dev/video10", &prof, (4, 1), false, true);
+        assert!(!windowed.contains(&"--no-window".to_string()));
+        assert!(windowed.contains(&"--window-title".to_string()));
+        assert!(windowed.contains(&"--v4l2-sink=/dev/video10".to_string()));
+
+        let compat = build_v4l2_scrcpy_args("SER123", "/dev/video10", &prof, (3, 1), true, false);
         assert!(compat.contains(&"--video-codec=h264".to_string()));
         assert!(!compat.iter().any(|a| a.starts_with("--video-encoder=")));
         assert!(!compat.iter().any(|a| a.starts_with("--video-codec-options=")));

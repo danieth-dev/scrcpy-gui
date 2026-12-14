@@ -82,6 +82,7 @@ impl ScrcpyOptions {
             throttle: self.throttle,
             quality: self.quality.clone(),
             wifi: false,
+            show_window: false,
         }
     }
 

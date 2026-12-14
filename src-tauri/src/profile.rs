@@ -746,6 +746,9 @@ pub struct ProfileRequest {
     /// Conexión por Wi-Fi (la fija el backend según el serial).
     #[serde(default, skip_deserializing)]
     pub wifi: bool,
+    /// Abre además la ventana `scrcpy Cámara` mientras alimenta la cámara virtual.
+    #[serde(rename = "showWindow", default)]
+    pub show_window: bool,
 }
 
 /// ¿Serial de una conexión inalámbrica? (IP:puerto o adb-tls por mDNS)

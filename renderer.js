@@ -11,7 +11,7 @@
     devices: [],
     discoveredWifi: [],
     sessions: {},         // serial -> { serial, mode, startedAt, resolution, fps, pid }
-    vcam: { running: false, serial: null, isDriverInstalled: false, deviceName: null, fps: 0, startedAt: null, resolution: null, profile: null },
+    vcam: { running: false, serial: null, showWindow: false, isDriverInstalled: false, deviceName: null, fps: 0, startedAt: null, resolution: null, profile: null },
     platform: /linux/i.test(navigator.platform || navigator.userAgent || '') ? 'linux' : 'windows',
     selectedDevice: null,
     settings: loadSettings(),
@@ -105,6 +105,7 @@
   const modalDeviceInfo = $('modalDeviceInfo');
   const modalLaunch = $('modalLaunch');
   const modalCamera = $('modalCamera');
+  const modalCameraLabel = $('modalCameraLabel');
   const modalVirtualCamera = $('modalVirtualCamera');
   const modalVirtualCameraLabel = $('modalVirtualCameraLabel');
   const modalEnableWifi = $('modalEnableWifi');
@@ -384,7 +385,7 @@
       return [
         dev.serial, dev.state || 'device', dev.brand, dev.model, dev.isWifi ? 1 : 0, dev.androidVersion, dev.batteryLevel,
         s ? `S:${s.mode}:${s.resolution}:${s.fps}` : '',
-        vcam ? `V:${state.vcam.resolution || ''}` : '',
+        vcam ? `V:${state.vcam.showWindow ? 'W' : 'H'}:${state.vcam.resolution || ''}` : (state.vcam.isDriverInstalled ? 'D1' : 'D0'),
         hKey, rec ? 1 : 0,
       ].join('|');
     }).join('\n');
@@ -464,7 +465,11 @@
       }
 
       const isRunning = !!state.sessions[dev.serial];
+      const isCamFallbackRunning = !!(isRunning && state.sessions[dev.serial]?.mode === 'camera');
       const isVcamRunning = !!(state.vcam && state.vcam.running && state.vcam.serial === dev.serial);
+      const isVcamWindow = isVcamRunning && !!state.vcam.showWindow;
+      const isVcamHeadless = isVcamRunning && !state.vcam.showWindow;
+      const isCamWindowActive = isVcamWindow || isCamFallbackRunning;
       const session = state.sessions[dev.serial] || {};
       const showVcamStrip = isVcamRunning && !isRunning;
       const card = document.createElement('article');
@@ -472,7 +477,9 @@
       card.dataset.serial = dev.serial;
       card.dataset.live = (isRunning || isVcamRunning) ? 'true' : 'false';
 
-      const liveTag = showVcamStrip ? 'Cámara virtual' : 'En vivo';
+      const liveTag = showVcamStrip
+        ? (isVcamWindow ? 'Cámara + Webcam' : 'Cámara virtual')
+        : 'En vivo';
       const liveRes = showVcamStrip
         ? (state.vcam.resolution || '1920x1080').replace('x', '×')
         : (session.resolution || 'nativa');
@@ -483,6 +490,18 @@
       const timerStart = showVcamStrip ? state.vcam.startedAt : session.startedAt;
 
       const canEnableWifi = !dev.isWifi && !hasWifiPeer(dev);
+      const camBtnTitle = isCamWindowActive
+        ? (isVcamWindow ? 'Detener cámara en ventana y webcam' : 'Detener cámara en ventana')
+        : isVcamHeadless
+          ? 'Abrir cámara en ventana (mantiene la webcam)'
+          : state.vcam.isDriverInstalled
+            ? 'Cámara en ventana (también funciona como webcam)'
+            : 'Cámara en ventana';
+      const vcamBtnTitle = isVcamHeadless
+        ? 'Detener cámara virtual'
+        : isVcamWindow
+          ? 'Cambiar a cámara virtual sin ventana'
+          : 'Iniciar cámara virtual (solo webcam, sin ventana)';
 
       card.innerHTML = `
         <div class="device-top">
@@ -506,7 +525,7 @@
             <span class="batt-bar" aria-hidden="true">${renderBattBar(dev.batteryLevel)}</span>
             ${escHtml(dev.batteryLevel)}%
           </span>` : ''}
-          ${isVcamRunning ? `<span class="chip" style="color:var(--accent);border-color:var(--accent)">Cámara virtual activa</span>` : ''}
+          ${isVcamRunning ? `<span class="chip" style="color:var(--accent);border-color:var(--accent)">${isVcamWindow ? 'Cámara + Webcam activa' : 'Cámara virtual activa'}</span>` : ''}
           ${renderHealthChip(dev.serial)}
           ${(state.reconnecting || {})[dev.serial] ? `<span class="chip temp warm reconn">Reconectando…</span>` : ''}
         </div>
@@ -525,11 +544,11 @@
           <button class="btn btn-danger stop">
             <svg class="ico"><use href="#i-stop"/></svg>Detener
           </button>
-          <button class="btn btn-icon btn-cam" aria-label="Cámara en ventana" title="Cámara en ventana">
-            <svg class="ico"><use href="#i-camera"/></svg>
+          <button class="btn btn-icon btn-cam ${isCamWindowActive ? 'btn-danger' : ''}" aria-label="Cámara en ventana" title="${camBtnTitle}">
+            <svg class="ico"><use href="${isCamWindowActive ? '#i-stop' : '#i-camera'}"/></svg>
           </button>
-          <button class="btn btn-icon btn-vcam ${isVcamRunning ? 'btn-danger' : ''}" aria-label="Cámara virtual" title="${isVcamRunning ? 'Detener cámara virtual' : 'Iniciar cámara virtual (webcam)'}">
-            <svg class="ico"><use href="${isVcamRunning ? '#i-stop' : '#i-vcam'}"/></svg>
+          <button class="btn btn-icon btn-vcam ${isVcamHeadless ? 'btn-danger' : ''}" aria-label="Cámara virtual" title="${vcamBtnTitle}">
+            <svg class="ico"><use href="${isVcamHeadless ? '#i-stop' : '#i-vcam'}"/></svg>
           </button>
           ${canEnableWifi ? `
           <button class="btn btn-icon btn-to-wifi" aria-label="Pasar a Wi-Fi" title="Pasar a Wi-Fi (sin cable)">
@@ -544,10 +563,10 @@
         if (state.sessions[dev.serial]) {
           stopSession(dev.serial);
         } else if (state.vcam.running && state.vcam.serial === dev.serial) {
-          toggleVirtualCam(dev.serial);
+          stopVirtualCam();
         }
       });
-      card.querySelector('.btn-cam').addEventListener('click', () => launchSession(dev.serial, 'camera'));
+      card.querySelector('.btn-cam').addEventListener('click', () => toggleCameraWindow(dev.serial));
       card.querySelector('.btn-vcam').addEventListener('click', () => toggleVirtualCam(dev.serial));
       const toWifiBtn = card.querySelector('.btn-to-wifi');
       if (toWifiBtn) toWifiBtn.addEventListener('click', () => enableWifiForDevice(dev, toWifiBtn));
@@ -707,11 +726,7 @@
     const hadVcam = state.vcam.running;
     state.sessions = {};
     if (hadVcam) {
-      state.vcam.running = false;
-      state.vcam.serial = null;
-      state.vcam.startedAt = null;
-      state.vcam.resolution = null;
-      state.vcam.profile = null;
+      clearVcamState();
     }
     renderDeviceCards();
     renderSessionsUI();
@@ -724,13 +739,95 @@
     showToast('Todas las sesiones detenidas', 'info');
   }
 
-  // ── 12.5 Cámara Virtual (Unity Video Capture) ──────────────────────
+  // ── 12.5 Cámara Virtual (Unity Video Capture / v4l2loopback) ───────
+  let vcamBusy = false;
+
+  function clearVcamState() {
+    state.vcam.running = false;
+    state.vcam.serial = null;
+    state.vcam.showWindow = false;
+    state.vcam.startedAt = null;
+    state.vcam.resolution = null;
+    state.vcam.profile = null;
+  }
+
+  async function stopVirtualCam({ silent = false } = {}) {
+    const wasWindow = state.vcam.showWindow;
+    await window.api.vcamStop();
+    clearVcamState();
+    renderDeviceCards();
+    renderSessionsUI();
+    if (!silent) {
+      showToast(wasWindow ? 'Cámara detenida' : 'Cámara virtual detenida', 'info');
+    }
+  }
+
+  async function startVirtualCam(serial, { showWindow = false } = {}) {
+    if (vcamBusy) return;
+    vcamBusy = true;
+    try {
+      // Si ya hay una sesión de cámara virtual (en otro modo u otro teléfono),
+      // detenerla y esperar a que libere la cámara Android antes de abrir la nueva.
+      if (state.vcam.running) {
+        await stopVirtualCam({ silent: true });
+      }
+      // Si había una cámara en ventana clásica en este teléfono, cerrarla también
+      // para evitar bloqueo exclusivo de la cámara Android.
+      if (state.sessions[serial]?.mode === 'camera') {
+        delete state.sessions[serial];
+        renderDeviceCards();
+        renderSessionsUI();
+        await window.api.stopScrcpy(serial);
+      }
+
+      showToast(showWindow ? 'Iniciando cámara en ventana + webcam…' : 'Iniciando cámara virtual…', 'info');
+      state.vcam.fps = 0;
+      state.vcam.decodedFps = undefined;
+      state.vcam.dropped = undefined;
+
+      const opts = { ...getLaunchOptions('camera'), showWindow: !!showWindow };
+      const res = await window.api.vcamStart(serial, opts);
+
+      if (res && res.ok) {
+        const dev = state.devices.find((d) => d.serial === serial);
+        if (dev) rememberDevice(dev);
+        state.vcam.running = true;
+        state.vcam.serial = serial;
+        state.vcam.showWindow = !!showWindow;
+        state.vcam.startedAt = res.startedAt || Date.now();
+        state.vcam.profile = res.profile || null;
+        if (res.profile) {
+          const p = res.profile;
+          const rot = p.orientation === 90 || p.orientation === 270;
+          state.vcam.resolution = rot ? `${p.height}x${p.width}` : `${p.width}x${p.height}`;
+        }
+        renderDeviceCards();
+        renderSessionsUI();
+        const vcamName = state.platform === 'linux'
+          ? (state.vcam.deviceName || 'v4l2loopback')
+          : 'Unity Video Capture';
+        const label = showWindow
+          ? `Cámara lista (también webcam «${vcamName}»)`
+          : `Cámara virtual activa en «${vcamName}»`;
+        showProfileNotes(res.profile, label);
+      } else {
+        showToast(
+          (showWindow ? 'Error iniciando cámara: ' : 'Error iniciando cámara virtual: ') + (res?.error || 'Desconocido'),
+          'error'
+        );
+      }
+    } finally {
+      vcamBusy = false;
+    }
+  }
+
   async function updateVcamStatus() {
     try {
       const status = await window.api.vcamGetStatus();
       if (!status) return;
       state.vcam.running = !!status.running;
       state.vcam.serial = status.serial || null;
+      state.vcam.showWindow = !!(status.running && status.showWindow);
       state.vcam.isDriverInstalled = !!status.isDriverInstalled;
       state.vcam.deviceName = status.deviceName || null;
       state.vcam.fps = status.fps || 0;
@@ -782,17 +879,30 @@
     }
   }
 
+  async function toggleCameraWindow(serial) {
+    if (vcamBusy) return;
+    if (state.vcam.running && state.vcam.serial === serial && state.vcam.showWindow) {
+      await stopVirtualCam();
+      return;
+    }
+    if (state.sessions[serial]?.mode === 'camera') {
+      await stopSession(serial);
+      return;
+    }
+    // Si el driver virtual está instalado, una sola captura alimenta la ventana
+    // nativa "scrcpy Cámara" Y la webcam del sistema al mismo tiempo.
+    if (state.vcam.isDriverInstalled) {
+      await startVirtualCam(serial, { showWindow: true });
+      return;
+    }
+    // Sin driver virtual, usar la ventana clásica de scrcpy para no fallar nunca.
+    await launchSession(serial, 'camera');
+  }
+
   async function toggleVirtualCam(serial) {
-    if (state.vcam.running && state.vcam.serial === serial) {
-      await window.api.vcamStop();
-      state.vcam.running = false;
-      state.vcam.serial = null;
-      state.vcam.startedAt = null;
-      state.vcam.resolution = null;
-      state.vcam.profile = null;
-      renderDeviceCards();
-      renderSessionsUI();
-      showToast('Cámara virtual detenida', 'info');
+    if (vcamBusy) return;
+    if (state.vcam.running && state.vcam.serial === serial && !state.vcam.showWindow) {
+      await stopVirtualCam();
       return;
     }
 
@@ -821,32 +931,7 @@
       return;
     }
 
-    showToast('Iniciando cámara virtual…', 'info');
-    state.vcam.fps = 0;
-    state.vcam.decodedFps = undefined;
-    state.vcam.dropped = undefined;
-    // Mismos ajustes que la cámara en ventana; el backend los adapta al teléfono.
-    const res = await window.api.vcamStart(serial, getLaunchOptions('camera'));
-
-    if (res && res.ok) {
-      state.vcam.running = true;
-      state.vcam.serial = serial;
-      state.vcam.startedAt = res.startedAt || Date.now();
-      state.vcam.profile = res.profile || null;
-      if (res.profile) {
-        const p = res.profile;
-        const rot = p.orientation === 90 || p.orientation === 270;
-        state.vcam.resolution = rot ? `${p.height}x${p.width}` : `${p.width}x${p.height}`;
-      }
-      renderDeviceCards();
-      renderSessionsUI();
-      const vcamName = state.platform === 'linux'
-        ? (state.vcam.deviceName || 'v4l2loopback')
-        : 'Unity Video Capture';
-      showProfileNotes(res.profile, `Cámara virtual activa en «${vcamName}»`);
-    } else {
-      showToast('Error iniciando cámara virtual: ' + (res?.error || 'Desconocido'), 'error');
-    }
+    await startVirtualCam(serial, { showWindow: false });
   }
 
   // ── 13. Modal de Dispositivo y Confirmación (<dialog> nativo) ──────
@@ -889,9 +974,16 @@
       </div>
     `;
 
+    const vcamHere = state.vcam.running && state.vcam.serial === dev.serial;
+    const camWinHere = (vcamHere && state.vcam.showWindow) || state.sessions[dev.serial]?.mode === 'camera';
+    const vcamHeadlessHere = vcamHere && !state.vcam.showWindow;
+    if (modalCameraLabel) {
+      modalCameraLabel.textContent = camWinHere
+        ? 'Detener cámara en ventana'
+        : (state.vcam.isDriverInstalled ? 'Cámara en ventana (+ webcam)' : 'Cámara en ventana');
+    }
     if (modalVirtualCameraLabel) {
-      const vcamHere = state.vcam.running && state.vcam.serial === dev.serial;
-      modalVirtualCameraLabel.textContent = vcamHere ? 'Detener cámara virtual' : 'Cámara virtual';
+      modalVirtualCameraLabel.textContent = vcamHeadlessHere ? 'Detener cámara virtual' : 'Cámara virtual (solo webcam)';
     }
 
     if (modalEnableWifi) {
@@ -945,8 +1037,9 @@
     if (modalCamera) {
       modalCamera.addEventListener('click', () => {
         if (state.selectedDevice) {
+          const serial = state.selectedDevice.serial;
           closeDeviceModal();
-          launchSession(state.selectedDevice.serial, 'camera');
+          toggleCameraWindow(serial);
         }
       });
     }
@@ -981,7 +1074,7 @@
             await stopSession(serial);
           }
           if (state.vcam.running && state.vcam.serial === serial) {
-            await toggleVirtualCam(serial);
+            await stopVirtualCam({ silent: true });
           }
           if (dev.isWifi) {
             await window.api.disconnect(serial);
@@ -1488,7 +1581,7 @@
     if (v && v.restarted && v.profile) {
       state.vcam.profile = v.profile;
       state.vcam.resolution = profileRes(v.profile);
-      applied.push(`Cámara virtual: ${describeProfile(v.profile)}`);
+      applied.push(`${state.vcam.showWindow ? 'Cámara + Webcam' : 'Cámara virtual'}: ${describeProfile(v.profile)}`);
     } else if (v && v.error) {
       failed.push(v.error);
     }
@@ -1922,11 +2015,7 @@
         if (t.action === 'stopped') {
           delete state.sessions[t.serial];
           if (state.vcam.serial === t.serial) {
-            state.vcam.running = false;
-            state.vcam.serial = null;
-            state.vcam.startedAt = null;
-            state.vcam.resolution = null;
-            state.vcam.profile = null;
+            clearVcamState();
           }
           renderSessionsUI();
           showToast(`Cámara detenida para proteger el teléfono${why}. Déjalo enfriar unos minutos.`, 'error');
@@ -2112,19 +2201,17 @@
     if (window.api.onVcamStopped) {
       window.api.onVcamStopped((info) => {
         const wasRunning = state.vcam.running;
+        const wasWindow = state.vcam.showWindow;
         if (state.reconnecting && info && info.serial) delete state.reconnecting[info.serial];
-        state.vcam.running = false;
-        state.vcam.serial = null;
-        state.vcam.startedAt = null;
-        state.vcam.resolution = null;
-        state.vcam.profile = null;
+        clearVcamState();
         renderDeviceCards();
         renderSessionsUI();
+        const label = wasWindow ? 'Cámara' : 'Cámara virtual';
         if (info && info.error) {
           console.error('[vcam]', info.error);
-          showToast('Cámara virtual detenida: ' + info.error, 'error');
+          showToast(`${label} detenida: ` + info.error, 'error');
         } else if (wasRunning) {
-          showToast('Cámara virtual detenida', 'info');
+          showToast(`${label} detenida`, 'info');
         }
       });
     }

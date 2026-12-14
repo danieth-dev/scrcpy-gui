@@ -298,6 +298,7 @@ impl VcamManager {
                 let (w, h) = sess.profile.output_size();
                 VcamStatus {
                     running: true,
+                    show_window: sess.request.show_window,
                     is_driver_installed: driver_installed,
                     is_driver32_installed: true,
                     device_name,
@@ -311,6 +312,7 @@ impl VcamManager {
             }
             None => VcamStatus {
                 running: false,
+                show_window: false,
                 is_driver_installed: driver_installed,
                 is_driver32_installed: true,
                 device_name,
@@ -393,7 +395,7 @@ impl VcamManager {
             return Err(("Inicio cancelado".into(), None));
         }
 
-        let args = build_v4l2_scrcpy_args(serial, &v4l2_dev, &prof, scrcpy_ver, compatible);
+        let args = build_v4l2_scrcpy_args(serial, &v4l2_dev, &prof, scrcpy_ver, compatible, request.show_window);
         let mut cmd = Command::new(&scrcpy_path);
         sanitize_host_cmd(&mut cmd);
         if let Some(parent) = scrcpy_path.parent()
@@ -547,16 +549,22 @@ impl VcamManager {
         let started = Instant::now();
         let started_at_ms = keep_started_at.unwrap_or_else(now_ms);
         let prof_for_sup = prof.clone();
+        let show_window = request.show_window;
         tokio::spawn(async move {
             let error: Option<String> = tokio::select! {
                 _ = stop.notified() => None,
                 status = child.wait() => {
-                    let detail = process_error(&log);
-                    Some(if detail.is_empty() {
-                        format!("La cámara virtual terminó ({})", status.map(|s| s.to_string()).unwrap_or_default())
+                    if show_window && status.as_ref().is_ok_and(|s| s.success()) {
+                        // El usuario cerró manualmente la ventana `scrcpy Cámara`.
+                        None
                     } else {
-                        detail
-                    })
+                        let detail = process_error(&log);
+                        Some(if detail.is_empty() {
+                            format!("La cámara virtual terminó ({})", status.map(|s| s.to_string()).unwrap_or_default())
+                        } else {
+                            detail
+                        })
+                    }
                 }
             };
 
@@ -660,7 +668,10 @@ impl VcamManager {
             };
             sess.quiet.store(true, Ordering::SeqCst);
             sess.stop.notify_one();
-            (new_request.unwrap_or(sess.request), sess.done, sess.started_at)
+            let keep_window = sess.request.show_window;
+            let mut req = new_request.unwrap_or(sess.request);
+            req.show_window = keep_window;
+            (req, sess.done, sess.started_at)
         };
         let _ = tokio::time::timeout(Duration::from_secs(6), done.wait_for(|d| *d)).await;
         request.throttle = Some(throttle);

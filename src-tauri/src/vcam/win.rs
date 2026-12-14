@@ -29,6 +29,7 @@ use crate::profile::{
     DEVICE_SERVER_PATH,
 };
 use crate::decoder;
+use super::preview_win::PreviewWindow;
 use super::VcamStatus;
 
 const LOG_CAP: usize = 16 * 1024;
@@ -251,6 +252,8 @@ struct ActiveVcamSession {
     quiet: Arc<AtomicBool>,
     /// Pasa a true cuando el supervisor ha liberado cámara, túnel y memoria.
     done: watch::Receiver<bool>,
+    /// Ventana nativa `scrcpy Cámara` (presente si `request.show_window == true`).
+    preview: Option<Arc<PreviewWindow>>,
 }
 
 #[derive(Default)]
@@ -395,8 +398,9 @@ fn schedule_reconnect(
     app: AppHandle,
     first_error: String,
     cancel: Arc<AtomicBool>,
+    preview: Option<Arc<PreviewWindow>>,
 ) {
-    tokio::spawn(reconnect_task(mgr, serial, request, app, first_error, cancel));
+    tokio::spawn(reconnect_task(mgr, serial, request, app, first_error, cancel, preview));
 }
 
 async fn reconnect_task(
@@ -406,15 +410,23 @@ async fn reconnect_task(
     app: AppHandle,
     first_error: String,
     cancel: Arc<AtomicBool>,
+    mut preview: Option<Arc<PreviewWindow>>,
 ) {
     let tools = profile::tools();
     let mut last = first_error;
 
-    let cancelled = |app: &AppHandle| {
+    let cancelled = |app: &AppHandle, pv: &mut Option<Arc<PreviewWindow>>| {
+        if let Some(p) = pv.take() {
+            p.close();
+        }
         let _ = app.emit("vcam:stopped", serde_json::json!({ "serial": serial, "error": null }));
     };
 
     for attempt in 1..=RECONNECT_ATTEMPTS {
+        if preview.as_ref().is_some_and(|p| p.is_closed()) {
+            cancelled(&app, &mut preview);
+            return;
+        }
         let _ = app.emit(
             "vcam:reconnecting",
             serde_json::json!({ "serial": serial, "attempt": attempt, "of": RECONNECT_ATTEMPTS, "reason": last }),
@@ -423,18 +435,18 @@ async fn reconnect_task(
             Ok(t) => profile::wait_for_device(&t.adb, &serial, RECONNECT_WAIT_DEVICE).await,
             Err(_) => false,
         };
-        if cancel.load(Ordering::SeqCst) {
-            cancelled(&app);
+        if cancel.load(Ordering::SeqCst) || preview.as_ref().is_some_and(|p| p.is_closed()) {
+            cancelled(&app, &mut preview);
             return;
         }
         if online {
             // Dar un respiro a adb/cámara tras volver.
             tokio::time::sleep(Duration::from_secs(1)).await;
-            if cancel.load(Ordering::SeqCst) {
-                cancelled(&app);
+            if cancel.load(Ordering::SeqCst) || preview.as_ref().is_some_and(|p| p.is_closed()) {
+                cancelled(&app, &mut preview);
                 return;
             }
-            match mgr.start(serial.clone(), request.clone(), app.clone()).await {
+            match mgr.start_inner(serial.clone(), request.clone(), app.clone(), None, preview.clone()).await {
                 Ok(p) => {
                     {
                         let mut st = mgr.state.lock().await;
@@ -445,7 +457,7 @@ async fn reconnect_task(
                     }
                     if cancel.load(Ordering::SeqCst) {
                         let _ = mgr.stop().await;
-                        cancelled(&app);
+                        cancelled(&app, &mut preview);
                         return;
                     }
                     let _ = app.emit("vcam:reconnected", serde_json::json!({ "serial": serial, "profile": p }));
@@ -459,12 +471,15 @@ async fn reconnect_task(
             last = "El teléfono no volvió a conectarse".into();
         }
         tokio::time::sleep(Duration::from_secs(2)).await;
-        if cancel.load(Ordering::SeqCst) {
-            cancelled(&app);
+        if cancel.load(Ordering::SeqCst) || preview.as_ref().is_some_and(|p| p.is_closed()) {
+            cancelled(&app, &mut preview);
             return;
         }
     }
 
+    if let Some(p) = preview.take() {
+        p.close();
+    }
     let msg = format!("Se perdió la conexión y no se pudo recuperar: {last}");
     {
         let mut st = mgr.state.lock().await;
@@ -483,9 +498,18 @@ fn schedule_fps_fallback(
     request: ProfileRequest,
     app: AppHandle,
     started_at_ms: u64,
+    preview: Option<Arc<PreviewWindow>>,
 ) {
     tokio::spawn(async move {
-        match Box::pin(mgr.start_inner(serial.clone(), request, app.clone(), Some(started_at_ms))).await {
+        match Box::pin(mgr.start_inner(
+            serial.clone(),
+            request,
+            app.clone(),
+            Some(started_at_ms),
+            preview.clone(),
+        ))
+        .await
+        {
             Ok(p) => {
                 let _ = app.emit(
                     "vcam:reconnected",
@@ -493,6 +517,9 @@ fn schedule_fps_fallback(
                 );
             }
             Err(e) => {
+                if let Some(p) = preview {
+                    p.close();
+                }
                 let _ = app.emit(
                     "vcam:stopped",
                     serde_json::json!({ "serial": serial, "error": e }),
@@ -593,6 +620,7 @@ impl VcamManager {
                 let (w, h) = sess.profile.output_size();
                 VcamStatus {
                     running: true,
+                    show_window: sess.request.show_window,
                     is_driver_installed: driver_installed,
                     is_driver32_installed: driver32_installed,
                     device_name: None,
@@ -606,6 +634,7 @@ impl VcamManager {
             }
             None => VcamStatus {
                 running: false,
+                show_window: false,
                 is_driver_installed: driver_installed,
                 is_driver32_installed: driver32_installed,
                 device_name: None,
@@ -854,7 +883,7 @@ impl VcamManager {
         request: ProfileRequest,
         app: AppHandle,
     ) -> Result<ResolvedProfile, String> {
-        self.start_inner(serial, request, app, None).await
+        self.start_inner(serial, request, app, None, None).await
     }
 
     async fn start_inner(
@@ -863,6 +892,7 @@ impl VcamManager {
         request: ProfileRequest,
         app: AppHandle,
         keep_started_at: Option<u64>,
+        keep_preview: Option<Arc<PreviewWindow>>,
     ) -> Result<ResolvedProfile, String> {
         let cancel_start = Arc::new(AtomicBool::new(false));
         {
@@ -892,7 +922,28 @@ impl VcamManager {
             }
         };
 
-        let (generation, stop, quiet, done_tx) = {
+        let stop = Arc::new(Notify::new());
+        let preview: Option<Arc<PreviewWindow>> = if request.show_window {
+            let stop_for_win = stop.clone();
+            let close_cb: Arc<dyn Fn() + Send + Sync> = Arc::new(move || stop_for_win.notify_one());
+            match keep_preview.filter(|p| !p.is_closed()) {
+                Some(existing) => {
+                    existing.set_on_close(close_cb);
+                    Some(existing)
+                }
+                None => {
+                    let (pw, ph) = bundle.prof.output_size();
+                    PreviewWindow::open(pw, ph, "scrcpy Cámara", close_cb).ok()
+                }
+            }
+        } else {
+            if let Some(old_pv) = keep_preview {
+                old_pv.close();
+            }
+            None
+        };
+
+        let (generation, quiet, done_tx) = {
             let mut st = self.state.lock().await;
             if st.starting.as_ref().is_some_and(|c| Arc::ptr_eq(c, &cancel_start)) {
                 st.starting = None;
@@ -900,6 +951,9 @@ impl VcamManager {
             if cancel_start.load(Ordering::SeqCst) {
                 self.sync_active(&st);
                 drop(st);
+                if let Some(pv) = preview {
+                    pv.close();
+                }
                 let _ = bundle.server.kill().await;
                 let _ = run_adb(&bundle.adb_path, &["-s", &serial, "forward", "--remove", &bundle.fwd_local]).await;
                 return Err("Inicio cancelado".into());
@@ -907,7 +961,6 @@ impl VcamManager {
 
             st.next_generation += 1;
             let generation = st.next_generation;
-            let stop = Arc::new(Notify::new());
             let quiet = Arc::new(AtomicBool::new(false));
             let (done_tx, done_rx) = watch::channel(false);
             st.session = Some(ActiveVcamSession {
@@ -919,9 +972,10 @@ impl VcamManager {
                 stop: stop.clone(),
                 quiet: quiet.clone(),
                 done: done_rx,
+                preview: preview.clone(),
             });
             self.sync_active(&st);
-            (generation, stop, quiet, done_tx)
+            (generation, quiet, done_tx)
         };
 
         let prof = bundle.prof;
@@ -939,8 +993,10 @@ impl VcamManager {
         let started = Instant::now();
         let started_at_ms = keep_started_at.unwrap_or_else(now_ms);
         let prof_for_sup = prof.clone();
+        let preview_w = preview.clone();
+        let preview_sup = preview;
         tokio::spawn(async move {
-            // Hilo dedicado: socket -> decodificar -> RGBA -> memoria Unity.
+            // Hilo dedicado: socket -> decodificar -> RGBA -> memoria Unity (+ vista previa opcional).
             let app_t = app.clone();
             let serial_t = serial.clone();
             let got_frame = Arc::new(AtomicBool::new(false));
@@ -953,6 +1009,9 @@ impl VcamManager {
                     got_frame_w.store(true, Ordering::Relaxed);
                     if sender.send_frame(w as i32, h as i32, rgba) {
                         sent += 1;
+                    }
+                    if let Some(ref pv) = preview_w {
+                        pv.submit_rgba(w, h, rgba);
                     }
                     decoded += 1;
                     let elapsed = window_start.elapsed();
@@ -1045,13 +1104,16 @@ impl VcamManager {
                         )
                     }),
                 );
-                schedule_fps_fallback(mgr, serial, request, app, started_at_ms);
+                schedule_fps_fallback(mgr, serial, request, app, started_at_ms, preview_sup);
             } else if !quiet.load(Ordering::SeqCst) {
                 // Corte inesperado tras funcionar un rato (cable, cargador,
                 // Wi-Fi): reconectar solo en vez de dejar la cámara caída.
                 if let (Some(err), Some(cancel)) = (error.clone(), reconnect_cancel) {
-                    schedule_reconnect(mgr, serial, request, app, err, cancel);
+                    schedule_reconnect(mgr, serial, request, app, err, cancel, preview_sup);
                 } else {
+                    if let Some(pv) = preview_sup {
+                        pv.close();
+                    }
                     let _ = app.emit(
                         "vcam:stopped",
                         serde_json::json!({ "serial": serial, "error": error }),
@@ -1104,20 +1166,26 @@ impl VcamManager {
         throttle: u8,
         app: AppHandle,
     ) -> Result<ResolvedProfile, String> {
-        let (mut request, mut done, started_at) = {
+        let (mut request, mut done, started_at, preview) = {
             let mut st = self.state.lock().await;
             let Some(sess) = st.session.take_if(|s| s.serial == serial) else {
                 return Err("No hay cámara virtual activa en ese teléfono".into());
             };
             sess.quiet.store(true, Ordering::SeqCst);
             sess.stop.notify_one();
-            (new_request.unwrap_or(sess.request), sess.done, sess.started_at)
+            let keep_window = sess.request.show_window;
+            let mut req = new_request.unwrap_or(sess.request);
+            req.show_window = keep_window;
+            (req, sess.done, sess.started_at, sess.preview)
         };
         let _ = tokio::time::timeout(Duration::from_secs(6), done.wait_for(|d| *d)).await;
         request.throttle = Some(throttle);
-        match self.start_inner(serial.to_string(), request, app.clone(), Some(started_at)).await {
+        match self.start_inner(serial.to_string(), request, app.clone(), Some(started_at), preview.clone()).await {
             Ok(p) => Ok(p),
             Err(e) => {
+                if let Some(pv) = preview {
+                    pv.close();
+                }
                 let _ = app.emit("vcam:stopped", serde_json::json!({ "serial": serial, "error": e }));
                 Err(e)
             }
@@ -1133,6 +1201,9 @@ impl VcamManager {
             cancel.store(true, Ordering::SeqCst);
         }
         if let Some(sess) = st.session.take() {
+            if let Some(pv) = sess.preview {
+                pv.close();
+            }
             // notify_one guarda el permiso aunque el supervisor aún no esté esperando.
             sess.stop.notify_one();
         }
@@ -1153,6 +1224,9 @@ impl VcamManager {
             }
             let done = st.session.take().map(|sess| {
                 sess.quiet.store(true, Ordering::SeqCst);
+                if let Some(pv) = sess.preview {
+                    pv.close();
+                }
                 sess.stop.notify_one();
                 sess.done
             });
