@@ -65,6 +65,7 @@
 
     // ── Herramientas e Información de la App ───────────────────────
     getToolsStatus: () => invoke('get_tools_status'),
+    runDiagnostics: () => invoke('run_diagnostics'),
     getAppInfo:     () => invoke('get_app_info'),
     checkUpdates:   () => invoke('check_updates'),
     openExternal:   (url) => invoke('open_external', { url }),

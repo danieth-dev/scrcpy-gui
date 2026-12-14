@@ -249,6 +249,7 @@ pub fn run() {
             win_maximize,
             win_close,
             get_tools_status,
+            run_diagnostics,
             get_app_info,
             check_updates,
             open_external,

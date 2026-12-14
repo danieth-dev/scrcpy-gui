@@ -43,6 +43,7 @@
     <symbol id="i-upload" viewBox="0 0 24 24"><path d="M12 16V4M7 9l5-5 5 5M4 17v2a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2v-2"/></symbol>
     <symbol id="i-keyboard" viewBox="0 0 24 24"><rect x="2.5" y="6" width="19" height="12" rx="2"/><path d="M6 10h.01M10 10h.01M14 10h.01M18 10h.01M7 14h10"/></symbol>
     <symbol id="i-screenshot" viewBox="0 0 24 24"><path d="M4 8V5a1 1 0 0 1 1-1h3M16 4h3a1 1 0 0 1 1 1v3M20 16v3a1 1 0 0 1-1 1h-3M8 20H5a1 1 0 0 1-1-1v-3"/><circle cx="12" cy="12" r="3"/></symbol>
+    <symbol id="i-diag" viewBox="0 0 24 24"><path d="M22 12h-4l-3 7-4-14-3 7H2"/></symbol>
 
   </svg>
 
@@ -134,7 +135,10 @@
               </ol>
               <div class="connect-usb-foot">
                 <button type="button" class="btn btn-primary" id="btnRefreshEmpty">
-                  <svg class="ico"><use href="#i-refresh"/></svg>Buscar teléfonos
+                  <svg class="ico"><use href="#i-refresh"/></svg><span data-i18n="scanDevices">Buscar teléfonos</span>
+                </button>
+                <button type="button" class="btn btn-ghost" id="btnDiagEmpty">
+                  <svg class="ico"><use href="#i-diag"/></svg><span data-i18n="troubleshoot">¿Problemas? Diagnóstico</span>
                 </button>
               </div>
             </div>
@@ -151,7 +155,7 @@
                     <h4>Vincular <span class="hint">solo la primera vez</span></h4>
                     <p class="desc">En <b>Depuración inalámbrica › Vincular con código</b> copia la dirección y el código de 6 dígitos.</p>
                     <div class="inline">
-                      <input class="field mono" id="pairEndpoint" placeholder="Dirección, ej. 192.168.1.6:37123" aria-label="Dirección de vinculación">
+                      <input class="field mono" id="pairEndpoint" placeholder="Dirección, ej. 192.168.1.50:37123" aria-label="Dirección de vinculación">
                       <input class="field mono code" id="pairCode" placeholder="000000" inputmode="numeric" maxlength="6" aria-label="Código de 6 dígitos">
                       <button type="button" class="btn" id="btnPairWifi">Vincular</button>
                     </div>
@@ -163,7 +167,7 @@
                     <h4>Conectar</h4>
                     <p class="desc">Escribe la dirección de la pantalla principal de <b>Depuración inalámbrica</b> (no la de vincular).</p>
                     <div class="inline">
-                      <input class="field mono" id="wifiEndpoint" placeholder="Dirección, ej. 192.168.1.6:41759" aria-label="Dirección de conexión">
+                      <input class="field mono" id="wifiEndpoint" placeholder="Dirección, ej. 192.168.1.50:41759" aria-label="Dirección de conexión">
                       <button type="button" class="btn btn-primary" id="btnConnectWifi">Conectar</button>
                     </div>
                   </div>
@@ -393,6 +397,15 @@
                 </label>
               </div>
               <div class="row">
+                <span class="lbl" data-i18n="autoReconnectWifiLbl">Reconectar automáticamente por Wi-Fi
+                  <small class="row-hint" data-i18n="autoReconnectWifiHint">Conecta solo teléfonos ya vinculados al detectarlos en tu red (Android 11+).</small>
+                </span>
+                <label class="switch">
+                  <input type="checkbox" id="autoReconnectWifi" aria-label="Reconectar automáticamente por Wi-Fi">
+                  <i></i>
+                </label>
+              </div>
+              <div class="row">
                 <span class="lbl"><span id="autostartLabel">Iniciar con Windows (en la bandeja)</span>
                   <small class="row-hint">Arranca oculta en segundo plano al encender el PC.</small>
                 </span>
@@ -400,6 +413,14 @@
                   <input type="checkbox" id="autostart" aria-label="Iniciar automáticamente con el sistema">
                   <i></i>
                 </label>
+              </div>
+              <div class="row">
+                <span class="lbl" data-i18n="languageLbl">Idioma</span>
+                <div class="seg" role="radiogroup" aria-label="Idioma">
+                  <label><input type="radio" name="lang" value="auto" checked><span data-i18n="langAuto">Auto</span></label>
+                  <label><input type="radio" name="lang" value="es"><span>Español</span></label>
+                  <label><input type="radio" name="lang" value="en"><span>English</span></label>
+                </div>
               </div>
             </div>
 
@@ -426,7 +447,8 @@
             <span class="legal">Basado en scrcpy de Genymobile (Apache-2.0) y Unity Capture (MIT) · Ver THIRD_PARTY_LICENSES.md.</span>
           </div>
           <div class="about-actions">
-            <button class="btn" id="btnCheckUpdates">Buscar actualizaciones</button>
+            <button class="btn btn-ghost" id="btnDiagnostics"><svg class="ico"><use href="#i-diag"/></svg><span data-i18n="diagnostics">Diagnóstico</span></button>
+            <button class="btn" id="btnCheckUpdates" data-i18n="checkUpdates">Buscar actualizaciones</button>
             <button class="btn btn-ghost" id="btnOpenGithub">GitHub</button>
           </div>
         </footer>
@@ -492,6 +514,30 @@
       <div class="shortcut-row"><span>Abrir notificaciones</span><kbd>Alt + N</kbd></div>
       <div class="shortcut-row"><span>Rotar pantalla</span><kbd>Alt + R</kbd></div>
       <div class="shortcut-row"><span>Enviar archivo o instalar APK</span><kbd>Arrastrar y soltar</kbd></div>
+    </div>
+  </dialog>
+
+  <!-- Modal: Diagnóstico y solución de problemas -->
+  <dialog class="modal modal-wide" id="diagModal" closedby="any" aria-labelledby="diagTitle">
+    <div class="modal-head">
+      <h2 id="diagTitle" data-i18n="diagTitle">Diagnóstico rápido</h2>
+      <button type="button" class="btn btn-icon btn-ghost" id="diagClose" aria-label="Cerrar"><svg class="ico"><use href="#i-x"/></svg></button>
+    </div>
+    <div class="diag-list" id="diagList">
+      <p class="desc">Comprobando entorno…</p>
+    </div>
+    <details class="manual-wifi" style="margin-top:var(--s3)">
+      <summary data-i18n="brandGuideTitle">Guía rápida por marca (Xiaomi, Samsung, Linux)</summary>
+      <div class="brand-tips">
+        <div><b>Xiaomi / Redmi / POCO (MIUI / HyperOS):</b> activa <i>Depuración USB</i> <b>y también</b> <i>Depuración USB (Ajustes de seguridad)</i> para poder tocar y escribir desde el PC.</div>
+        <div><b>Samsung:</b> Ajustes › Acerca del teléfono › <i>Información del software</i> › toca 7 veces <i>Número de compilación</i>.</div>
+        <div><b>Cable USB:</b> muchos cables económicos son solo de carga; si el teléfono no pide permiso, prueba otro cable o puerto USB.</div>
+        <div><b>Linux (Ubuntu / Debian / Kubuntu / Mint):</b> instala <code>sudo apt install adb scrcpy v4l2loopback-dkms</code>; para modo cámara se recomienda <code>scrcpy 2.2+</code>.</div>
+      </div>
+    </details>
+    <div class="modal-footer" style="margin-top:var(--s3)">
+      <button type="button" class="btn btn-ghost" id="btnDiagCopy" data-i18n="copySummary">Copiar resumen</button>
+      <button type="button" class="btn btn-primary" id="btnDiagRerun" data-i18n="recheck">Volver a comprobar</button>
     </div>
   </dialog>
 

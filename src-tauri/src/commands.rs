@@ -47,6 +47,221 @@ pub async fn get_tools_status() -> ToolsStatus {
 }
 
 #[tauri::command]
+pub async fn run_diagnostics(vcam: State<'_, VcamManager>) -> Result<serde_json::Value, String> {
+    let mut checks: Vec<serde_json::Value> = Vec::new();
+    let mut summary = vec![format!(
+        "scrcpy GUI v{} ({})",
+        env!("CARGO_PKG_VERSION"),
+        std::env::consts::OS
+    )];
+
+    // 1. ADB
+    let adb_path = tools::find_adb();
+    if let Some(ref adb) = adb_path {
+        let ver = tokio::task::spawn_blocking({
+            let adb = adb.clone();
+            move || {
+                let mut cmd = std::process::Command::new(&adb);
+                tools::sanitize_host_std_cmd(&mut cmd);
+                #[cfg(target_os = "windows")]
+                {
+                    use std::os::windows::process::CommandExt;
+                    cmd.creation_flags(0x0800_0000);
+                }
+                cmd.arg("--version")
+                    .output()
+                    .ok()
+                    .and_then(|o| {
+                        String::from_utf8_lossy(&o.stdout)
+                            .lines()
+                            .next()
+                            .map(|l| l.trim().to_string())
+                    })
+                    .filter(|s| !s.is_empty())
+            }
+        })
+        .await
+        .ok()
+        .flatten()
+        .unwrap_or_else(|| "disponible".into());
+        summary.push(format!("ADB: OK ({ver})"));
+        checks.push(serde_json::json!({
+            "id": "adb",
+            "label": "ADB (puente Android)",
+            "status": "ok",
+            "detail": ver,
+        }));
+    } else {
+        summary.push("ADB: FALTA".into());
+        checks.push(serde_json::json!({
+            "id": "adb",
+            "label": "ADB (puente Android)",
+            "status": "error",
+            "detail": "No encontrado",
+            "hint": if cfg!(target_os = "windows") {
+                "Reinstala scrcpy GUI con el instalador oficial."
+            } else {
+                "Instálalo en Linux con: sudo apt install adb scrcpy"
+            },
+        }));
+    }
+
+    // 2. scrcpy
+    let scrcpy_path = tools::find_scrcpy();
+    if let Some(ref scrcpy) = scrcpy_path {
+        let ver_str = profile::scrcpy_version(scrcpy).await.unwrap_or_default();
+        let semver = profile::parse_scrcpy_semver(&ver_str);
+        let status = if semver < (2, 2) { "warn" } else { "ok" };
+        let detail = if ver_str.is_empty() {
+            "Disponible (versión no detectada)".into()
+        } else {
+            format!("scrcpy v{ver_str}")
+        };
+        let hint = if semver > (0, 0) && semver < (2, 2) {
+            Some("Funciona «Ver pantalla», pero el modo cámara/webcam requiere scrcpy 2.2 o superior.")
+        } else {
+            None
+        };
+        summary.push(format!("scrcpy: {status} ({detail})"));
+        checks.push(serde_json::json!({
+            "id": "scrcpy",
+            "label": "Motor scrcpy",
+            "status": status,
+            "detail": detail,
+            "hint": hint,
+        }));
+    } else {
+        summary.push("scrcpy: FALTA".into());
+        checks.push(serde_json::json!({
+            "id": "scrcpy",
+            "label": "Motor scrcpy",
+            "status": "error",
+            "detail": "No encontrado",
+            "hint": if cfg!(target_os = "windows") {
+                "Reinstala scrcpy GUI con el instalador oficial."
+            } else {
+                "Instálalo en Linux con: sudo apt install scrcpy"
+            },
+        }));
+    }
+
+    // 3. Cámara virtual y entorno específico del SO
+    let vcam_st = vcam.get_status().await;
+    #[cfg(target_os = "windows")]
+    {
+        let (status, detail, hint) = if vcam_st.is_driver_installed && vcam_st.is_driver32_installed {
+            ("ok", "Unity Video Capture (64 y 32 bits)", None)
+        } else if vcam_st.is_driver_installed {
+            ("warn", "Solo 64 bits instalado", Some("Pulsa «Instalar driver» en Ajustes para apps de 32 bits."))
+        } else {
+            ("warn", "Driver no registrado", Some("Pulsa «Instalar driver» en Ajustes › Cámara virtual."))
+        };
+        summary.push(format!("Webcam: {status} ({detail})"));
+        checks.push(serde_json::json!({
+            "id": "vcam",
+            "label": "Driver de webcam virtual",
+            "status": status,
+            "detail": detail,
+            "hint": hint,
+        }));
+
+        // 4. FFmpeg (Windows)
+        let ffmpeg_res = scrcpy_path
+            .as_ref()
+            .and_then(|p| p.parent())
+            .map(crate::decoder::available)
+            .unwrap_or_else(|| Err("Carpeta scrcpy no encontrada".into()));
+        match ffmpeg_res {
+            Ok(_) => {
+                summary.push("FFmpeg: OK".into());
+                checks.push(serde_json::json!({
+                    "id": "ffmpeg",
+                    "label": "Decodificador de vídeo (FFmpeg)",
+                    "status": "ok",
+                    "detail": "Librerías verificadas",
+                }));
+            }
+            Err(e) => {
+                summary.push(format!("FFmpeg: ERROR ({e})"));
+                checks.push(serde_json::json!({
+                    "id": "ffmpeg",
+                    "label": "Decodificador de vídeo (FFmpeg)",
+                    "status": "error",
+                    "detail": e,
+                    "hint": "Reinstala scrcpy GUI para restaurar las DLL de FFmpeg.",
+                }));
+            }
+        }
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        let (status, detail, hint) = if vcam_st.is_driver_installed {
+            ("ok", vcam_st.device_name.unwrap_or_else(|| "v4l2loopback listo".into()), None)
+        } else {
+            (
+                "warn",
+                "v4l2loopback inactivo".into(),
+                Some("Instala v4l2loopback-dkms y pulsa «Activar v4l2loopback» en Ajustes."),
+            )
+        };
+        summary.push(format!("Webcam: {status} ({detail})"));
+        checks.push(serde_json::json!({
+            "id": "vcam",
+            "label": "Cámara virtual (v4l2loopback)",
+            "status": status,
+            "detail": detail,
+            "hint": hint,
+        }));
+
+        let session_type = std::env::var("XDG_SESSION_TYPE").unwrap_or_else(|_| "desconocido".into());
+        summary.push(format!("Sesión gráfica: {session_type}"));
+        checks.push(serde_json::json!({
+            "id": "display",
+            "label": "Sesión gráfica Linux",
+            "status": "ok",
+            "detail": format!("{session_type} (respaldo automático a X11 si Wayland falla)"),
+        }));
+    }
+
+    // 5. Dispositivos conectados
+    let devs = adb::get_devices(HashSet::new()).await;
+    let list = devs.devices.unwrap_or_default();
+    let online = list.iter().filter(|d| d.state.is_empty() || d.state == "device").count();
+    let unauth = list.iter().filter(|d| d.state == "unauthorized").count();
+    let (dev_status, dev_detail, dev_hint) = if online > 0 {
+        ("ok", format!("{online} teléfono(s) listo(s)"), None)
+    } else if unauth > 0 {
+        (
+            "warn",
+            format!("{unauth} teléfono(s) esperando permiso USB"),
+            Some("Desbloquea el móvil y toca «Permitir» en el aviso de depuración USB."),
+        )
+    } else {
+        (
+            "warn",
+            "Ningún teléfono conectado ahora".into(),
+            Some("Usa un cable USB de datos (no solo carga) o escanea el QR en Depuración inalámbrica."),
+        )
+    };
+    summary.push(format!("Dispositivos: {dev_detail}"));
+    checks.push(serde_json::json!({
+        "id": "devices",
+        "label": "Teléfonos Android",
+        "status": dev_status,
+        "detail": dev_detail,
+        "hint": dev_hint,
+    }));
+
+    Ok(serde_json::json!({
+        "ok": true,
+        "platform": std::env::consts::OS,
+        "appVersion": env!("CARGO_PKG_VERSION"),
+        "checks": checks,
+        "summaryText": summary.join("\n"),
+    }))
+}
+
+#[tauri::command]
 pub async fn get_app_info() -> AppInfo {
     tools::get_app_info()
 }

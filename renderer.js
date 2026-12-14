@@ -108,10 +108,19 @@
   const chkProtection = $('deviceProtection');
   const autoActionRadios = $$('input[name="autoConnectAction"]');
   const chkAutoWifiOnUsb = $('autoWifiOnUsb');
+  const chkAutoReconnectWifi = $('autoReconnectWifi');
   const chkAutostart = $('autostart');
+  const langRadios = $$('input[name="lang"]');
+  const btnDiagEmpty = $('btnDiagEmpty');
+  const btnDiagnostics = $('btnDiagnostics');
   const btnCheckUpdates = $('btnCheckUpdates');
   const btnOpenGithub = $('btnOpenGithub');
   const btnResetSettings = $('btnResetSettings');
+  const diagModal = $('diagModal');
+  const diagClose = $('diagClose');
+  const diagList = $('diagList');
+  const btnDiagCopy = $('btnDiagCopy');
+  const btnDiagRerun = $('btnDiagRerun');
 
   // Modal y Toasts
   const deviceModal = $('deviceModal');
@@ -163,7 +172,81 @@
       deviceProtection: true,
       autoConnectAction: 'none', // 'none' | 'mirror' | 'vcam'
       autoWifiOnUsb: false,
+      autoReconnectWifi: false,
+      lang: 'auto', // 'auto' | 'es' | 'en'
     };
+  }
+
+  // ── 3.5 Idioma ligero (Español / English) ──────────────────────────
+  const I18N_EN = {
+    scanDevices: 'Scan phones',
+    troubleshoot: 'Having trouble? Diagnostics',
+    autoReconnectWifiLbl: 'Auto-reconnect over Wi-Fi',
+    autoReconnectWifiHint: 'Automatically connects paired phones when detected on your network (Android 11+).',
+    languageLbl: 'Language',
+    langAuto: 'Auto',
+    diagnostics: 'Diagnostics',
+    checkUpdates: 'Check for updates',
+    diagTitle: 'Quick diagnostics',
+    brandGuideTitle: 'Quick guide by brand (Xiaomi, Samsung, Linux)',
+    copySummary: 'Copy summary',
+    recheck: 'Check again',
+  };
+  const I18N_ES = {
+    scanDevices: 'Buscar teléfonos',
+    troubleshoot: '¿Problemas? Diagnóstico',
+    autoReconnectWifiLbl: 'Reconectar automáticamente por Wi-Fi',
+    autoReconnectWifiHint: 'Conecta solo teléfonos ya vinculados al detectarlos en tu red (Android 11+).',
+    languageLbl: 'Idioma',
+    langAuto: 'Auto',
+    diagnostics: 'Diagnóstico',
+    checkUpdates: 'Buscar actualizaciones',
+    diagTitle: 'Diagnóstico rápido',
+    brandGuideTitle: 'Guía rápida por marca (Xiaomi, Samsung, Linux)',
+    copySummary: 'Copiar resumen',
+    recheck: 'Volver a comprobar',
+  };
+
+  function activeLang() {
+    const pref = state.settings?.lang || 'auto';
+    if (pref === 'es' || pref === 'en') return pref;
+    const nav = (navigator.language || 'es').toLowerCase();
+    return nav.startsWith('en') ? 'en' : 'es';
+  }
+
+  function applyLanguage() {
+    const lang = activeLang();
+    document.documentElement.lang = lang;
+    const dict = lang === 'en' ? I18N_EN : I18N_ES;
+    $$('[data-i18n]').forEach((el) => {
+      const key = el.dataset.i18n;
+      if (!key || !(key in dict)) return;
+      // Si el elemento tiene hijos <small class="row-hint">, solo reemplazar el primer nodo de texto.
+      const firstText = [...el.childNodes].find((n) => n.nodeType === Node.TEXT_NODE);
+      if (el.children.length > 0 && firstText) {
+        firstText.textContent = dict[key];
+      } else {
+        el.textContent = dict[key];
+      }
+    });
+    // Etiquetas principales de navegación y cabeceras
+    const navDev = document.querySelector('.nav[data-view="devices"]');
+    const navSet = document.querySelector('.nav[data-view="settings"]');
+    if (navDev) navDev.lastChild.textContent = lang === 'en' ? 'Devices' : 'Dispositivos';
+    if (navSet) navSet.lastChild.textContent = lang === 'en' ? 'Settings' : 'Ajustes';
+    const hDev = document.querySelector('#viewDevices h1');
+    const hSet = document.querySelector('#viewSettings h1');
+    if (hDev) hDev.textContent = lang === 'en' ? 'Devices' : 'Dispositivos';
+    if (hSet) hSet.textContent = lang === 'en' ? 'Settings' : 'Ajustes';
+    const subSet = document.querySelector('#viewSettings .sub');
+    if (subSet) {
+      subSet.textContent = lang === 'en'
+        ? 'Changes are saved and applied live.'
+        : 'Los cambios se guardan y se aplican al momento.';
+    }
+    if (btnAddWifi) btnAddWifi.lastChild.textContent = lang === 'en' ? 'Connect Wi-Fi' : 'Conectar por Wi-Fi';
+    if (btnStopAll) btnStopAll.lastChild.textContent = lang === 'en' ? 'Stop all' : 'Detener todo';
+    if (btnResetSettings) btnResetSettings.lastChild.textContent = lang === 'en' ? 'Reset defaults' : 'Restablecer valores';
   }
 
   function loadSettings() {
@@ -758,11 +841,17 @@
 
   // ── 9. Estado de Sesiones Activas (botón Detener todo si hay ≥2) ──
   function renderSessionsUI() {
-    if (!btnStopAll) return;
     const sessionCount = Object.keys(state.sessions).length;
     const hasVcam = !!(state.vcam && state.vcam.running && state.vcam.serial);
     const total = sessionCount + (hasVcam ? 1 : 0);
-    btnStopAll.hidden = total < 2;
+    if (btnStopAll) btnStopAll.hidden = total < 2;
+    if (btnClose) {
+      btnClose.title = total > 0
+        ? (activeLang() === 'en'
+          ? 'Minimize to tray (active session keeps running)'
+          : 'Ocultar en la bandeja (la sesión seguirá activa)')
+        : (activeLang() === 'en' ? 'Close' : 'Cerrar');
+    }
   }
 
   // ── 10. Lista de Dispositivos Recientes (Wi-Fi sin conexión) ──────
@@ -1386,6 +1475,23 @@
     if (shortcutsClose && shortcutsModal) {
       shortcutsClose.addEventListener('click', () => shortcutsModal.close());
     }
+    if (diagClose && diagModal) {
+      diagClose.addEventListener('click', () => diagModal.close());
+    }
+    if (btnDiagEmpty) btnDiagEmpty.addEventListener('click', openDiagnosticsModal);
+    if (btnDiagnostics) btnDiagnostics.addEventListener('click', openDiagnosticsModal);
+    if (btnDiagRerun) btnDiagRerun.addEventListener('click', runDiagnosticsUI);
+    if (btnDiagCopy) {
+      btnDiagCopy.addEventListener('click', async () => {
+        if (!lastDiagSummary) return;
+        try {
+          await navigator.clipboard.writeText(lastDiagSummary);
+          showToast('Resumen de diagnóstico copiado', 'success');
+        } catch (_) {
+          showToast('No se pudo copiar al portapapeles', 'warn');
+        }
+      });
+    }
     if (confirmClose && confirmDialog) {
       confirmClose.addEventListener('click', () => confirmDialog.close('cancel'));
     }
@@ -1651,6 +1757,40 @@
     }
   }
 
+  let lastDiagSummary = '';
+
+  async function runDiagnosticsUI() {
+    if (!diagList || !window.api.runDiagnostics) return;
+    diagList.innerHTML = '<p class="desc">Comprobando entorno…</p>';
+    const res = await window.api.runDiagnostics();
+    if (!res || !res.ok || !Array.isArray(res.checks)) {
+      diagList.innerHTML = '<p class="desc">No se pudo ejecutar el diagnóstico.</p>';
+      return;
+    }
+    lastDiagSummary = res.summaryText || '';
+    diagList.innerHTML = res.checks.map((c) => {
+      const icon = c.status === 'ok' ? '✓' : c.status === 'error' ? '✕' : '!';
+      return `
+        <div class="diag-item">
+          <span class="diag-dot ${escHtml(c.status)}">${icon}</span>
+          <div class="diag-body">
+            <b>${escHtml(c.label)}</b>
+            <span>${escHtml(c.detail || '')}</span>
+            ${c.hint ? `<small>${escHtml(c.hint)}</small>` : ''}
+          </div>
+        </div>
+      `;
+    }).join('');
+  }
+
+  function openDiagnosticsModal() {
+    if (!diagModal) return;
+    if (!diagModal.open) diagModal.showModal();
+    runDiagnosticsUI();
+  }
+
+  const autoWifiConnectTried = new Set();
+
   function renderDiscoveredWifi() {
     if (!discoveredWifiBlock || !discoveredWifiList) return;
     const connected = state.devices || [];
@@ -1667,6 +1807,17 @@
     discoveredWifiBlock.hidden = false;
 
     list.forEach((svc) => {
+      // Auto-reconexión inteligente Wi-Fi (Android 11+ mDNS) cuando está activada
+      if (state.settings.autoReconnectWifi && !autoWifiConnectTried.has(svc.endpoint)) {
+        autoWifiConnectTried.add(svc.endpoint);
+        window.api.connectWifi(svc.host, svc.port).then((res) => {
+          if (res && res.ok) {
+            showToast(`Reconectado automáticamente por Wi-Fi (${svc.name})`, 'success');
+            refreshDevices();
+          }
+        }).catch(() => {});
+      }
+
       const div = document.createElement('div');
       div.className = 'recent-item';
       div.innerHTML = `
@@ -1738,15 +1889,23 @@
       if (c) c.addEventListener('change', commitSettingsFromUI);
     });
 
-    // Preferencias de automatización (no reinician sesiones activas)
+    // Preferencias de automatización e idioma (no reinician sesiones activas)
     const saveAutomation = () => {
       const checkedAction = [...autoActionRadios].find((r) => r.checked);
       state.settings.autoConnectAction = checkedAction ? checkedAction.value : 'none';
       state.settings.autoWifiOnUsb = chkAutoWifiOnUsb ? chkAutoWifiOnUsb.checked : false;
+      state.settings.autoReconnectWifi = chkAutoReconnectWifi ? chkAutoReconnectWifi.checked : false;
+      const checkedLang = [...langRadios].find((r) => r.checked);
+      state.settings.lang = checkedLang ? checkedLang.value : 'auto';
       saveSettings();
+      applyLanguage();
+      renderDeviceCards({ force: true });
+      renderSessionsUI();
     };
     autoActionRadios.forEach((r) => r.addEventListener('change', saveAutomation));
     if (chkAutoWifiOnUsb) chkAutoWifiOnUsb.addEventListener('change', saveAutomation);
+    if (chkAutoReconnectWifi) chkAutoReconnectWifi.addEventListener('change', saveAutomation);
+    langRadios.forEach((r) => r.addEventListener('change', saveAutomation));
 
     if (chkAutostart && window.api.getAutostart && window.api.setAutostart) {
       window.api.getAutostart().then((res) => {
@@ -1881,6 +2040,9 @@
     if (chkProtection) chkProtection.checked = s.deviceProtection !== false;
     autoActionRadios.forEach((r) => { r.checked = r.value === (s.autoConnectAction || 'none'); });
     if (chkAutoWifiOnUsb) chkAutoWifiOnUsb.checked = !!s.autoWifiOnUsb;
+    if (chkAutoReconnectWifi) chkAutoReconnectWifi.checked = !!s.autoReconnectWifi;
+    langRadios.forEach((r) => { r.checked = r.value === (s.lang || 'auto'); });
+    applyLanguage();
   }
 
   function commitSettingsFromUI() {
@@ -1912,6 +2074,8 @@
       deviceProtection: chkProtection ? chkProtection.checked : true,
       autoConnectAction: getRadioVal(autoActionRadios, 'none'),
       autoWifiOnUsb: chkAutoWifiOnUsb ? chkAutoWifiOnUsb.checked : false,
+      autoReconnectWifi: chkAutoReconnectWifi ? chkAutoReconnectWifi.checked : false,
+      lang: getRadioVal(langRadios, 'auto'),
     };
 
     saveSettings();
@@ -2705,6 +2869,20 @@
     syncWifiQrLifecycle();
     // El backend arranca con la protección activada: sincronizar la elección.
     applyLive({ silent: true });
+
+    // Comprobación discreta de actualizaciones 4 s después de arrancar (silenciosa si no hay red).
+    setTimeout(() => {
+      if (!window.api.checkUpdates) return;
+      window.api.checkUpdates().then((res) => {
+        if (res && res.ok && res.updateAvailable && res.latest) {
+          showToast(`Nueva versión v${res.latest} disponible`, 'info', {
+            actionLabel: 'Descargar',
+            onAction: () => res.htmlUrl && window.api.openExternal(res.htmlUrl),
+            duration: 9000,
+          });
+        }
+      }).catch(() => {});
+    }, 4000);
 
 
     // Timer de actualización de dispositivos cada 4s
