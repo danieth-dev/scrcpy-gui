@@ -4,6 +4,11 @@ Todos los cambios notables de **scrcpy GUI** se documentan aquí.
 Formato basado en [Keep a Changelog](https://keepachangelog.com/es-ES/1.1.0/).
 Versionado: [SemVer](https://semver.org/lang/es/).
 
+## [2.1.8] — 2026-12-14
+
+### Cambiado
+- **Orientación simplificada a `Horizontal | Vertical`:** eliminadas las opciones redundantes *Izquierda* y *Derecha*, renombrado *Normal* a **Horizontal**, y las dimensiones del selector de resolución de cámara se muestran automáticamente en vertical (`1080×1920`, `720×1280`, etc.) al elegir **Vertical**.
+
 ## [2.1.7] — 2026-12-14
 
 ### Añadido

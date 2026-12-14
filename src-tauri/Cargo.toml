@@ -1,6 +1,6 @@
 [package]
 name = "scrcpy-gui"
-version = "2.1.7"
+version = "2.1.8"
 description = "scrcpy GUI en Rust"
 authors = ["danieth-dev"]
 license = "Apache-2.0"

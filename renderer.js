@@ -158,7 +158,7 @@
         merged.screenRes = 1080;
         merged.screenFps = parsed.maxFps || 60;
       }
-      if (!['0', 'vertical', '90', '270'].includes(String(merged.orientation))) {
+      if (!['0', 'vertical'].includes(String(merged.orientation))) {
         merged.orientation = '0';
       }
       return merged;
@@ -1326,7 +1326,11 @@
       });
     });
     rotRadios.forEach((r) => {
-      r.addEventListener('change', commitSettingsFromUI);
+      r.addEventListener('change', () => {
+        state.settings.orientation = r.value;
+        renderOptions(lastCaps);
+        commitSettingsFromUI();
+      });
     });
 
     [chkTorch, chkCameraMirror, chkNoAudio, chkStayAwake, chkScreenOff, chkProtection].forEach((c) => {
@@ -1464,7 +1468,7 @@
 
     codecRadios.forEach((r) => { r.checked = r.value === (s.codec || 'h264'); });
     facingRadios.forEach((r) => { r.checked = r.value === (s.cameraFacing || 'front'); });
-    const rotVal = ['0', 'vertical', '90', '270'].includes(String(s.orientation)) ? String(s.orientation) : '0';
+    const rotVal = ['0', 'vertical'].includes(String(s.orientation)) ? String(s.orientation) : '0';
     rotRadios.forEach((r) => { r.checked = r.value === rotVal; });
     if (chkCameraMirror) chkCameraMirror.checked = !!s.cameraMirror;
 
@@ -1627,8 +1631,6 @@
       `cámara ${FACING_LABEL[p.facing] || p.facing}`,
     ];
     if (p.vertical) parts.push('vertical');
-    else if (p.orientation === 270) parts.push('izquierda');
-    else if (p.orientation === 90) parts.push('derecha');
     if (p.mirror) parts.push('espejo');
     if (p.zoom > 1) parts.push(`zoom ${Number(p.zoom).toFixed(1)}×`);
     if (p.torch) parts.push('linterna');
@@ -1774,9 +1776,11 @@
     const camList = hasRealCameraCaps(res) ? res.cameraOptions : null;
     const cam = activeCameraOption(res);
     const best = cam.sizes[0];
+    const isVert = s.orientation === 'vertical';
+    const fmtSize = (w, h) => isVert ? `${h}×${w}` : `${w}×${h}`;
     fillSelect(selCamRes, [
-      { value: 0, label: camList && best ? `Máxima del teléfono (${best[0]}×${best[1]})` : 'Máxima del teléfono' },
-      ...cam.sizes.map(([w, h]) => ({ value: h, label: `${tierName(h)} · ${w}×${h}` })),
+      { value: 0, label: camList && best ? `Máxima del teléfono (${fmtSize(best[0], best[1])})` : 'Máxima del teléfono' },
+      ...cam.sizes.map(([w, h]) => ({ value: h, label: `${tierName(h)} · ${fmtSize(w, h)}` })),
     ], s.maxSize ?? 0);
     syncCamFpsForResolution(cam, s.maxFps || 30, !!camList);
 
