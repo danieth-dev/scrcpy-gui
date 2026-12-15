@@ -11,7 +11,9 @@
 
 use std::ffi::{c_char, c_int, c_void, CString};
 use std::io::Read;
-use std::path::{Path, PathBuf};
+use std::path::Path;
+#[cfg(any(target_os = "windows", test))]
+use std::path::PathBuf;
 use std::sync::{Arc, OnceLock};
 
 #[cfg(target_os = "windows")]
