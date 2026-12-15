@@ -140,6 +140,59 @@ pub(crate) fn build_v4l2_scrcpy_args(
     args
 }
 
+/// Genera un frame oscuro de privacidad (`#0b1512`) con icono minimalista de cámara
+/// tachada centrado (se cachea por resolución en Windows y Linux PipeWire).
+pub(crate) fn make_privacy_frame(width: u32, height: u32) -> Vec<u8> {
+    let w = width as usize;
+    let h = height as usize;
+    let mut buf = vec![0u8; w * h * 4];
+    let bg = [11u8, 21, 18, 255];      // #0b1512
+    let card = [22u8, 40, 34, 255];    // #162822
+    let ring = [42u8, 74, 62, 255];    // #2a4a3e
+    let slash = [61u8, 220, 132, 255]; // #3ddc84
+
+    let (px, _) = buf.as_chunks_mut::<4>();
+    px.fill(bg);
+
+    let min_dim = (w.min(h) as i32).max(64);
+    let cx = (w as i32) / 2;
+    let cy = (h as i32) / 2;
+    let body_w = (min_dim / 6).max(32);
+    let body_h = (body_w * 7) / 10;
+    let lens_r = (body_h / 2).max(10);
+    let slash_half = (body_w * 9) / 10;
+    let stroke = (min_dim / 140).clamp(2, 6);
+
+    let y0 = (cy - slash_half - stroke).max(0) as usize;
+    let y1 = (cy + slash_half + stroke).min(h as i32) as usize;
+    let x0 = (cx - slash_half - stroke).max(0) as usize;
+    let x1 = (cx + slash_half + stroke).min(w as i32) as usize;
+
+    for y in y0..y1 {
+        let dy = y as i32 - cy;
+        for x in x0..x1 {
+            let dx = x as i32 - cx;
+            let idx = y * w + x;
+            let in_body = dx.abs() <= body_w && dy.abs() <= body_h;
+            let in_top = dx.abs() <= body_w / 2 && dy >= -(body_h + body_h / 3) && dy <= -body_h;
+            if in_body || in_top {
+                px[idx] = card;
+                let dist2 = dx * dx + dy * dy;
+                let r_out = lens_r * lens_r;
+                let r_in = (lens_r - stroke * 2).max(2);
+                let r_in2 = r_in * r_in;
+                if dist2 <= r_out && dist2 >= r_in2 {
+                    px[idx] = ring;
+                }
+            }
+            if dx.abs() <= slash_half && dy.abs() <= slash_half && (dx - dy).abs() <= stroke {
+                px[idx] = slash;
+            }
+        }
+    }
+    buf
+}
+
 #[cfg(target_os = "windows")]
 pub(crate) mod preview_d3d11;
 #[cfg(target_os = "windows")]
@@ -152,7 +205,9 @@ pub(crate) mod win;
 pub use win::VcamManager;
 
 #[cfg(not(target_os = "windows"))]
-mod linux;
+pub(crate) mod linux_pw;
+#[cfg(not(target_os = "windows"))]
+pub(crate) mod linux;
 #[cfg(not(target_os = "windows"))]
 pub use linux::VcamManager;
 

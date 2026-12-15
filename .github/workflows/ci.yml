@@ -56,6 +56,8 @@ jobs:
             librsvg2-dev \
             libgtk-3-dev \
             libssl-dev \
+            libpipewire-0.3-dev \
+            libavcodec-dev \
             pkg-config \
             build-essential
 
@@ -79,8 +81,19 @@ jobs:
 
       - name: Tests unitarios (Rust)
         working-directory: src-tauri
-        run: cargo test --lib
+        run: cargo test --lib -- --nocapture
 
       - name: Clippy (Rust)
         working-directory: src-tauri
         run: cargo clippy --all-targets -- -D warnings
+
+      - name: Verificar carga dinámica (sin dependencia dura de libpipewire ni libavcodec)
+        working-directory: src-tauri
+        run: |
+          cargo build
+          ldd target/debug/scrcpy-gui
+          if ldd target/debug/scrcpy-gui | grep -iE "libpipewire|libavcodec|libavutil"; then
+            echo "ERROR: dependencia dinámica dura detectada (debe ser dlopen en runtime)"
+            exit 1
+          fi
+          echo "OK: cero dependencias duras en libpipewire/libavcodec"

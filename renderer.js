@@ -1331,8 +1331,13 @@
         vcamDriverStatus.style.color = complete ? 'var(--accent)' : 'var(--warn)';
         vcamDriverStatus.style.borderColor = complete ? 'var(--accent)' : 'var(--warn)';
         if (linux) {
-          vcamDriverStatus.textContent = complete ? 'Listo' : 'Sin activar';
-          if (label) label.textContent = complete ? 'Recargar v4l2loopback' : 'Activar v4l2loopback';
+          const isPipeWire = !!(status.deviceName && status.deviceName.includes('PipeWire'));
+          vcamDriverStatus.textContent = isPipeWire ? 'Listo (PipeWire)' : (complete ? 'Listo' : 'Sin activar');
+          if (label) {
+            label.textContent = isPipeWire
+              ? 'Activar v4l2loopback (opcional)'
+              : (complete ? 'Recargar v4l2loopback' : 'Activar v4l2loopback');
+          }
         } else {
           vcamDriverStatus.textContent = complete ? 'Instalado'
             : has64 ? 'Incompleto (falta 32 bits)'
@@ -1345,9 +1350,12 @@
         }
         if (hint) {
           if (linux) {
-            hint.innerHTML = complete
-              ? `Dispositivo virtual detectado: <b>${escHtml(status.deviceName || 'v4l2loopback')}</b>. Elígelo en OBS, Zoom, Meet o Discord.`
-              : 'Usa <b>v4l2loopback</b> en Linux para exponer el teléfono como webcam. Pulsa «Activar v4l2loopback» (pedirá contraseña del sistema).';
+            const isPipeWire = !!(status.deviceName && status.deviceName.includes('PipeWire'));
+            hint.innerHTML = isPipeWire
+              ? 'Cámara virtual nativa <b>PipeWire</b> lista sin permisos de administrador (compatible con Secure Boot): elige <b>scrcpy Camera</b> en Firefox, Chrome, OBS, Zoom o Discord.'
+              : complete
+                ? `Dispositivo virtual detectado: <b>${escHtml(status.deviceName || 'v4l2loopback')}</b>. Elígelo en OBS, Zoom, Meet o Discord.`
+                : 'En Linux usa <b>PipeWire</b> automáticamente (sin contraseña) o <b>v4l2loopback</b> como respaldo. Pulsa «Activar v4l2loopback» si tu sistema no usa PipeWire.';
           } else {
             const hasMf = status.deviceName === 'scrcpy Camera';
             hint.innerHTML = hasMf

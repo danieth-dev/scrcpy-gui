@@ -238,19 +238,65 @@ pub async fn run_diagnostics(vcam: State<'_, VcamManager>) -> Result<serde_json:
     }
     #[cfg(not(target_os = "windows"))]
     {
-        let (status, detail, hint) = if vcam_st.is_driver_installed {
-            ("ok", vcam_st.device_name.unwrap_or_else(|| "v4l2loopback listo".into()), None)
+        let (pw_socket, pw_runtime, ff_res, v4l2_dev) = tokio::task::spawn_blocking({
+            let dir = scrcpy_path
+                .as_ref()
+                .and_then(|p| p.parent().map(|d| d.to_path_buf()))
+                .unwrap_or_else(|| std::path::PathBuf::from("/usr/bin"));
+            move || {
+                (
+                    crate::vcam::linux_pw::has_live_socket(),
+                    crate::vcam::linux_pw::has_runtime(),
+                    crate::decoder::available(&dir),
+                    crate::vcam::linux::find_v4l2_loopback_device(),
+                )
+            }
+        })
+        .await
+        .unwrap_or((false, false, Err("No comprobado".into()), None));
+
+        let pw_ready = pw_socket && pw_runtime && ff_res.is_ok();
+        let active_tag = if vcam_st.running { " · activa" } else { "" };
+        let (status, detail, hint) = if pw_ready {
+            let extra = v4l2_dev
+                .as_ref()
+                .map(|(p, _)| format!(" + respaldo {p}"))
+                .unwrap_or_default();
+            (
+                "ok",
+                format!("PipeWire nativo · sin root (scrcpy Camera){extra}{active_tag}"),
+                None,
+            )
+        } else if let Some((path, label)) = v4l2_dev {
+            let reason = if !pw_socket {
+                "PipeWire inactivo"
+            } else if !pw_runtime {
+                "sin libpipewire-0.3"
+            } else {
+                "sin libavcodec"
+            };
+            (
+                "ok",
+                format!("{label} ({path}) · respaldo v4l2loopback ({reason}){active_tag}"),
+                None,
+            )
+        } else if pw_socket && pw_runtime {
+            (
+                "warn",
+                "PipeWire activo, pero falta libavcodec del sistema".to_string(),
+                Some("Instala FFmpeg (p. ej. sudo apt install libavcodec-extra o scrcpy) para activar la cámara PipeWire sin root, o usa v4l2loopback."),
+            )
         } else {
             (
                 "warn",
-                "v4l2loopback inactivo".into(),
-                Some("Instala v4l2loopback-dkms y pulsa «Activar v4l2loopback» en Ajustes."),
+                "Sin PipeWire activo ni v4l2loopback".to_string(),
+                Some("En escritorios modernos activa PipeWire, o instala v4l2loopback-dkms y pulsa «Activar v4l2loopback» en Ajustes."),
             )
         };
         summary.push(format!("Webcam: {status} ({detail})"));
         checks.push(serde_json::json!({
             "id": "vcam",
-            "label": "Cámara virtual (v4l2loopback)",
+            "label": "Cámara virtual (PipeWire / v4l2loopback)",
             "status": status,
             "detail": detail,
             "hint": hint,

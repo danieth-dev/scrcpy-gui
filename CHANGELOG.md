@@ -4,6 +4,19 @@ Todos los cambios notables de **scrcpy GUI** se documentan aquí.
 Formato basado en [Keep a Changelog](https://keepachangelog.com/es-ES/1.1.0/).
 Versionado: [SemVer](https://semver.org/lang/es/).
 
+## [2.5.0] — 2026-12-14
+
+### Añadido — Evolución Fase 3: Cámara virtual nativa PipeWire en Linux (cero `sudo`, Secure Boot compatible)
+- **Cliente PipeWire 0.3 nativo (`scrcpy Camera`) cargado dinámicamente vía `dlopen` (`libpipewire-0.3.so.0`):**
+  - **Sin contraseña `sudo` ni módulos del kernel:** funciona de serie con **Secure Boot activado** en Ubuntu 24.04+, Kubuntu 24.04/26.04, Fedora, Arch y Mint moderno.
+  - Publica el nodo `Video/Source` (`media.role=Camera`, nombre `scrcpy Camera`) negociando `NV12` nativo (con respaldo automático `BGRx`) y sin dependencias dinámicas duras en `ldd` (100 % seguro para `.AppImage` y `.deb` en distros sin PipeWire).
+  - **Paridad de controles en vivo con Windows 11:** **Pausa (privacidad)** y **Espejo horizontal en 0 ms** sin reiniciar el stream, **detección real de consumidor activo** (`PW_STREAM_STATE_STREAMING`) en la tarjeta y la bandeja, y persistencia del nodo virtual durante reconexiones automáticas.
+- **Decodificador `NV12` multiplataforma en proceso (`decoder.rs`):**
+  - Carga dinámica pareada de `libavcodec.so.62..59` / `libavutil.so.60..57` del sistema en Linux (compatible con FFmpeg 5.x–8.x y `scrcpy` 2.2–4.x).
+- **Motor dual con respaldo automático `v4l2loopback`:**
+  - Prioriza PipeWire automáticamente y cae de forma transparente a `v4l2loopback` en sistemas X11/PulseAudio antiguos o cuando se solicita ventana simultánea con `v4l2loopback` cargado.
+  - Diagnóstico rápido y *Ajustes* ahora informan el backend activo (`PipeWire nativo · sin root` vs `v4l2loopback`).
+
 ## [2.4.0] — 2026-12-14
 
 ### Mejorado — Evolución Fase 2: Vista previa GPU Direct3D 11 en `NV12` nativo (Windows)

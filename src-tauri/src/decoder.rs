@@ -1,9 +1,9 @@
-//! Decodificador de vídeo en proceso para la cámara virtual.
+//! Decodificador de vídeo en proceso para la cámara virtual (Windows y Linux).
 //!
-//! Usa las librerías de FFmpeg que ya trae el release oficial de scrcpy
-//! (`avcodec-*.dll`, `avutil-*.dll`), cargadas en tiempo de ejecución: no hace
-//! falta `ffmpeg.exe` (≈220 MB) ni copiar cada frame por tuberías entre
-//! procesos. La conversión YUV → RGBA se hace en Rust con SIMD y varios hilos.
+//! Usa dinámicamente las librerías de FFmpeg ya instaladas (`avcodec-*.dll` /
+//! `avutil-*.dll` junto a `scrcpy` en Windows, o `libavcodec.so.*` / `libavutil.so.*`
+//! del sistema en Linux): sin dependencia dura en el binario ni tuberías `ffmpeg`.
+//! Produce frames `NV12` compactos (empaquetado `YUV420P → NV12` con SSE2).
 //!
 //! Protocolo (servidor scrcpy con `send_frame_meta=true`): cada paquete va
 //! precedido de 12 bytes: `pts_y_flags: u64 BE` + `tamaño: u32 BE`.
@@ -14,7 +14,10 @@ use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, OnceLock};
 
+#[cfg(target_os = "windows")]
 use libloading::os::windows::{Library, LOAD_WITH_ALTERED_SEARCH_PATH};
+#[cfg(not(target_os = "windows"))]
+use libloading::Library;
 use yuvutils_rs::{
     rgba_to_yuv_nv12, yuv_nv12_to_rgba, BufferStoreMut, YuvBiPlanarImage, YuvBiPlanarImageMut,
     YuvConversionMode, YuvRange, YuvStandardMatrix,
@@ -285,6 +288,7 @@ struct Api {
 unsafe impl Send for Api {}
 unsafe impl Sync for Api {}
 
+#[cfg(target_os = "windows")]
 fn find_dll(dir: &Path, prefix: &str) -> Option<PathBuf> {
     let mut found: Vec<PathBuf> = std::fs::read_dir(dir)
         .ok()?
@@ -299,17 +303,77 @@ fn find_dll(dir: &Path, prefix: &str) -> Option<PathBuf> {
     found.pop()
 }
 
+/// Pares compatibles `(libavcodec, libavutil)` en Linux (FFmpeg 8.x -> 5.x).
+#[cfg(any(not(target_os = "windows"), test))]
+const LINUX_FFMPEG_PAIRS: &[(&str, &str)] = &[
+    ("libavcodec.so.62", "libavutil.so.60"),
+    ("libavcodec.so.61", "libavutil.so.59"),
+    ("libavcodec.so.60", "libavutil.so.58"),
+    ("libavcodec.so.59", "libavutil.so.57"),
+    ("libavcodec.so", "libavutil.so"),
+];
+
+#[cfg(not(target_os = "windows"))]
+fn open_linux_so(dir: &Path, soname: &str) -> Option<Library> {
+    let local = dir.join(soname);
+    if local.is_file()
+        && let Ok(lib) = unsafe { Library::new(&local) }
+    {
+        return Some(lib);
+    }
+    if let Ok(lib) = unsafe { Library::new(soname) } {
+        return Some(lib);
+    }
+    for sys_dir in [
+        "/usr/lib/x86_64-linux-gnu",
+        "/lib/x86_64-linux-gnu",
+        "/usr/lib/aarch64-linux-gnu",
+        "/lib/aarch64-linux-gnu",
+        "/usr/lib64",
+        "/usr/lib",
+    ] {
+        let p = Path::new(sys_dir).join(soname);
+        if p.is_file()
+            && let Ok(lib) = unsafe { Library::new(&p) }
+        {
+            return Some(lib);
+        }
+    }
+    None
+}
+
+#[cfg(not(target_os = "windows"))]
+fn load_ffmpeg_libs(dir: &Path) -> Result<(Library, Library), String> {
+    for &(codec_so, util_so) in LINUX_FFMPEG_PAIRS {
+        if let (Some(avutil), Some(avcodec)) = (open_linux_so(dir, util_so), open_linux_so(dir, codec_so)) {
+            return Ok((avutil, avcodec));
+        }
+    }
+    Err(
+        "No se encontraron las librerías FFmpeg (libavcodec/libavutil 59-62) en el sistema"
+            .into(),
+    )
+}
+
+#[cfg(target_os = "windows")]
+fn load_ffmpeg_libs(dir: &Path) -> Result<(Library, Library), String> {
+    let avutil_path = find_dll(dir, "avutil-").ok_or("No se encontró avutil-*.dll junto a scrcpy")?;
+    let avcodec_path = find_dll(dir, "avcodec-").ok_or("No se encontró avcodec-*.dll junto a scrcpy")?;
+    unsafe {
+        // LOAD_WITH_ALTERED_SEARCH_PATH: resolver dependencias (avutil,
+        // swresample) desde la carpeta de la DLL, no la del .exe.
+        let avutil = Library::load_with_flags(&avutil_path, LOAD_WITH_ALTERED_SEARCH_PATH)
+            .map_err(|e| format!("No se pudo cargar {}: {e}", avutil_path.display()))?;
+        let avcodec = Library::load_with_flags(&avcodec_path, LOAD_WITH_ALTERED_SEARCH_PATH)
+            .map_err(|e| format!("No se pudo cargar {}: {e}", avcodec_path.display()))?;
+        Ok((avutil, avcodec))
+    }
+}
+
 impl Api {
     fn load(dir: &Path) -> Result<Self, String> {
-        let avutil_path = find_dll(dir, "avutil-").ok_or("No se encontró avutil-*.dll junto a scrcpy")?;
-        let avcodec_path = find_dll(dir, "avcodec-").ok_or("No se encontró avcodec-*.dll junto a scrcpy")?;
+        let (avutil, avcodec) = load_ffmpeg_libs(dir)?;
         unsafe {
-            // LOAD_WITH_ALTERED_SEARCH_PATH: resolver dependencias (avutil,
-            // swresample) desde la carpeta de la DLL, no la del .exe.
-            let avutil = Library::load_with_flags(&avutil_path, LOAD_WITH_ALTERED_SEARCH_PATH)
-                .map_err(|e| format!("No se pudo cargar {}: {e}", avutil_path.display()))?;
-            let avcodec = Library::load_with_flags(&avcodec_path, LOAD_WITH_ALTERED_SEARCH_PATH)
-                .map_err(|e| format!("No se pudo cargar {}: {e}", avcodec_path.display()))?;
             macro_rules! sym {
                 ($lib:expr, $name:literal) => {
                     *$lib
@@ -633,6 +697,15 @@ mod tests {
         available(&dir).unwrap();
     }
 
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn system_ffmpeg_loads_and_opens_h264_decoder() {
+        // En CI Ubuntu 24.04 con libavcodec-dev instalado, debe cargar vía dlopen y abrir H.264.
+        let dir = Path::new("/usr/bin");
+        available(dir).expect("libavcodec/libavutil del sistema debe cargar dinámicamente");
+        let _dec = Decoder::new(dir, "h264", 1).expect("Decoder H.264 debe inicializarse en Linux");
+    }
+
     fn scrcpy_dir() -> Option<PathBuf> {
         let p = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("..").join("vendor").join("scrcpy");
         p.join("scrcpy.exe").is_file().then_some(p)
@@ -742,6 +815,33 @@ mod tests {
     }
 
     #[test]
+    fn linux_ffmpeg_pair_table_matches_version_guard() {
+        for &(codec_so, util_so) in LINUX_FFMPEG_PAIRS {
+            if let (Some(c), Some(u)) = (
+                codec_so.strip_prefix("libavcodec.so.").and_then(|s| s.parse::<u32>().ok()),
+                util_so.strip_prefix("libavutil.so.").and_then(|s| s.parse::<u32>().ok()),
+            ) {
+                assert!(check_ffmpeg_versions(u << 16, c << 16).is_ok());
+            }
+        }
+    }
+
+    fn flip_rgba_ref(width: usize, height: usize, src: &[u8], dst: &mut Vec<u8>) {
+        let row_bytes = width * 4;
+        if dst.len() != src.len() {
+            dst.resize(src.len(), 0);
+        }
+        for y in 0..height {
+            let off = y * row_bytes;
+            let (src_px, _) = src[off..off + row_bytes].as_chunks::<4>();
+            let (dst_px, _) = dst[off..off + row_bytes].as_chunks_mut::<4>();
+            for (d, s) in dst_px.iter_mut().zip(src_px.iter().rev()) {
+                *d = *s;
+            }
+        }
+    }
+
+    #[test]
     fn bench_nv12_vs_legacy_rgba_pipeline() {
         use std::time::Instant;
         use yuvutils_rs::{yuv420_to_rgba, YuvPlanarImage};
@@ -785,7 +885,7 @@ mod tests {
 
             let t2 = Instant::now();
             for _ in 0..iters {
-                crate::vcam::win::flip_rgba_horizontal_into(w as usize, h as usize, &rgba, &mut rgba_flip);
+                flip_rgba_ref(w as usize, h as usize, &rgba, &mut rgba_flip);
             }
             let legacy_flip_us = t2.elapsed().as_secs_f64() * 1e6 / iters as f64;
 
