@@ -22,7 +22,8 @@
 #include <time.h>
 
 #include <pipewire/pipewire.h>
-#include <spa/buffer.h>
+#include <spa/buffer/buffer.h>
+#include <spa/buffer/meta.h>
 #include <spa/param/buffers.h>
 #include <spa/param/format-utils.h>
 #include <spa/param/props.h>
