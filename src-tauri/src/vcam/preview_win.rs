@@ -1,12 +1,14 @@
 //! Ventana nativa ligera (Win32) para previsualizar la cámara mientras alimenta
-//! simultáneamente la cámara virtual DirectShow (`Unity Video Capture`).
+//! simultáneamente la cámara virtual (`scrcpy Camera` Win11 MF / `Unity Video Capture`).
 //!
-//! Diseño sin bloqueo:
-//! - El hilo decodificador copia el frame RGBA al slot sólo si el hilo de la
-//!   ventana está libre (`try_lock`); nunca frena ni retrasa a Unity Capture.
-//! - La ventana convierte RGBA → BGRA en su propio hilo y pinta con `StretchDIBits`
-//!   (`HALFTONE`), conservando la relación de aspecto (16:9, 9:16 vertical, etc.)
-//!   con barras oscuras `#0b1512` y sin parpadeos (`WM_ERASEBKGND` -> 1).
+//! Diseño sin bloqueo y acelerado por GPU (v2.4+):
+//! - El hilo decodificador entrega el frame `NV12` compacto al slot sólo si el hilo
+//!   de la ventana está libre (`try_lock`); nunca frena ni retrasa a la webcam.
+//! - Renderizador principal: **Direct3D 11 (`preview_d3d11.rs`)** con texturas `R8_UNORM`
+//!   y `R8G8_UNORM`, shader HLSL precompilado `NV12 → RGB` (BT.709/BT.601) y VSync.
+//!   Cero conversiones `NV12 → RGBA → BGRA` en CPU.
+//! - Respaldo automático transparente: GDI `StretchDIBits` (`HALFTONE`) si el equipo no
+//!   dispone de Direct3D 11 o se pierde el dispositivo gráfico.
 //! - Barra de título oscura nativa de Windows 10/11 (`DWMWA_USE_IMMERSIVE_DARK_MODE`).
 //! - Controles rápidos: clic derecho (menú contextual), doble clic / F / F11 para
 //!   pantalla completa, y atajos de teclado (`T` fijar encima, `M` espejo, `P` pausar,
@@ -15,6 +17,9 @@
 use std::ffi::c_void;
 use std::sync::atomic::{AtomicBool, AtomicIsize, Ordering};
 use std::sync::{mpsc, Arc, Mutex, OnceLock};
+
+use super::preview_d3d11::D3d11Preview;
+use crate::decoder::{self, Nv12Color};
 
 type Hwnd = *mut c_void;
 type Hdc = *mut c_void;
@@ -58,10 +63,12 @@ const SRCCOPY: u32 = 0x00CC_0020;
 const BI_RGB: u32 = 0;
 
 const WM_DESTROY: u32 = 0x0002;
+const WM_SIZE: u32 = 0x0005;
 const WM_PAINT: u32 = 0x000F;
 const WM_CLOSE: u32 = 0x0010;
 const WM_ERASEBKGND: u32 = 0x0014;
 const WM_GETMINMAXINFO: u32 = 0x0024;
+const SIZE_MINIMIZED: usize = 1;
 const WM_CONTEXTMENU: u32 = 0x007B;
 const WM_KEYDOWN: u32 = 0x0100;
 const WM_LBUTTONDBLCLK: u32 = 0x0203;
@@ -211,24 +218,24 @@ struct PaintStruct {
 }
 
 #[repr(C)]
-struct BitmapInfoHeader {
-    bi_size: u32,
-    bi_width: i32,
-    bi_height: i32,
-    bi_planes: u16,
-    bi_bit_count: u16,
-    bi_compression: u32,
-    bi_size_image: u32,
-    bi_x_pels_per_meter: i32,
-    bi_y_pels_per_meter: i32,
-    bi_clr_used: u32,
-    bi_clr_important: u32,
+pub(super) struct BitmapInfoHeader {
+    pub(super) bi_size: u32,
+    pub(super) bi_width: i32,
+    pub(super) bi_height: i32,
+    pub(super) bi_planes: u16,
+    pub(super) bi_bit_count: u16,
+    pub(super) bi_compression: u32,
+    pub(super) bi_size_image: u32,
+    pub(super) bi_x_pels_per_meter: i32,
+    pub(super) bi_y_pels_per_meter: i32,
+    pub(super) bi_clr_used: u32,
+    pub(super) bi_clr_important: u32,
 }
 
 #[repr(C)]
-struct BitmapInfo {
-    header: BitmapInfoHeader,
-    colors: [u32; 1],
+pub(super) struct BitmapInfo {
+    pub(super) header: BitmapInfoHeader,
+    pub(super) colors: [u32; 1],
 }
 
 #[link(name = "kernel32")]
@@ -316,10 +323,10 @@ unsafe extern "system" {
 #[link(name = "gdi32")]
 unsafe extern "system" {
     fn CreateSolidBrush(color: u32) -> Hbrush;
-    fn DeleteObject(obj: *mut c_void) -> i32;
-    fn SetStretchBltMode(hdc: Hdc, mode: i32) -> i32;
+    pub(super) fn DeleteObject(obj: *mut c_void) -> i32;
+    pub(super) fn SetStretchBltMode(hdc: Hdc, mode: i32) -> i32;
     fn SetBrushOrgEx(hdc: Hdc, x: i32, y: i32, pt: *mut Point) -> i32;
-    fn StretchDIBits(
+    pub(super) fn StretchDIBits(
         hdc: Hdc,
         x_dest: i32,
         y_dest: i32,
@@ -350,7 +357,7 @@ fn to_wide(s: &str) -> Vec<u16> {
     s.encode_utf16().chain(std::iter::once(0)).collect()
 }
 
-fn rgba_to_bgra(rgba: &[u8], bgra: &mut Vec<u8>) {
+pub(super) fn rgba_to_bgra(rgba: &[u8], bgra: &mut Vec<u8>) {
     if bgra.len() != rgba.len() {
         bgra.resize(rgba.len(), 0);
     }
@@ -379,7 +386,7 @@ fn format_window_title(base: &str, state: PreviewMenuState) -> String {
 
 /// Calcula el rectángulo centrado `(x, y, w, h)` manteniendo la relación de
 /// aspecto exacta de `(src_w, src_h)` dentro de `(dst_w, dst_h)`.
-fn fit_aspect_rect(dst_w: i32, dst_h: i32, src_w: u32, src_h: u32) -> (i32, i32, i32, i32) {
+pub(super) fn fit_aspect_rect(dst_w: i32, dst_h: i32, src_w: u32, src_h: u32) -> (i32, i32, i32, i32) {
     if dst_w <= 0 || dst_h <= 0 || src_w == 0 || src_h == 0 {
         return (0, 0, dst_w.max(0), dst_h.max(0));
     }
@@ -420,7 +427,8 @@ fn initial_client_size(work_w: i32, work_h: i32, vid_w: u32, vid_h: u32) -> (i32
 struct FrameSlot {
     width: u32,
     height: u32,
-    rgba: Vec<u8>,
+    color: Nv12Color,
+    nv12: Vec<u8>,
     dirty: bool,
 }
 
@@ -442,9 +450,16 @@ struct SharedState {
 struct WindowLocal {
     shared: Arc<SharedState>,
     bg_brush: Hbrush,
+    d3d: Option<D3d11Preview>,
+    d3d_failed: bool,
     width: u32,
     height: u32,
-    bgra: Vec<u8>,
+    color: Nv12Color,
+    has_frame: bool,
+    nv12_buf: Vec<u8>,
+    // Buffers de respaldo GDI: 0 bytes asignados mientras Direct3D 11 esté activo.
+    gdi_rgba: Vec<u8>,
+    gdi_bgra: Vec<u8>,
     fullscreen: bool,
     saved_placement: WindowPlacement,
     saved_style: isize,
@@ -535,8 +550,8 @@ impl PreviewWindow {
         }
     }
 
-    /// Entrega el último frame RGBA sin bloquear nunca al hilo decodificador.
-    pub fn submit_rgba(&self, w: u32, h: u32, rgba: &[u8]) {
+    /// Entrega el último frame NV12 compacto sin bloquear nunca al hilo decodificador.
+    pub fn submit_nv12(&self, w: u32, h: u32, nv12: &[u8], color: Nv12Color) {
         if self.shared.closed.load(Ordering::Relaxed) {
             return;
         }
@@ -552,12 +567,13 @@ impl PreviewWindow {
         let Ok(mut slot) = self.shared.slot.try_lock() else {
             return;
         };
-        if slot.rgba.len() != rgba.len() {
-            slot.rgba.resize(rgba.len(), 0);
+        if slot.nv12.len() != nv12.len() {
+            slot.nv12.resize(nv12.len(), 128);
         }
-        slot.rgba.copy_from_slice(rgba);
+        slot.nv12.copy_from_slice(nv12);
         slot.width = w;
         slot.height = h;
+        slot.color = color;
         slot.dirty = true;
         drop(slot);
 
@@ -831,12 +847,23 @@ fn run_window_thread(
         }
 
         let bg_brush = CreateSolidBrush(BG_COLORREF);
+        let mut d3d = D3d11Preview::new(hwnd, cw.max(1) as u32, ch.max(1) as u32).ok();
+        let d3d_failed = d3d.is_none();
+        if let Some(ref mut gpu) = d3d {
+            let _ = gpu.draw_and_present(cw.max(1) as u32, ch.max(1) as u32, 0);
+        }
         let local = Box::new(WindowLocal {
             shared: shared.clone(),
             bg_brush,
+            d3d,
+            d3d_failed,
             width: init_w,
             height: init_h,
-            bgra: Vec::new(),
+            color: Nv12Color::default(),
+            has_frame: false,
+            nv12_buf: Vec::new(),
+            gdi_rgba: Vec::new(),
+            gdi_bgra: Vec::new(),
             fullscreen: false,
             saved_placement: WindowPlacement::default(),
             saved_style: 0,
@@ -894,6 +921,52 @@ unsafe fn resize_for_orientation_change(hwnd: Hwnd, new_w: u32, new_h: u32) {
     }
 }
 
+fn refresh_gdi_from_nv12(local: &mut WindowLocal) {
+    if !local.has_frame || local.nv12_buf.is_empty() || local.width == 0 || local.height == 0 {
+        return;
+    }
+    if decoder::nv12_to_rgba_into(local.width, local.height, &local.nv12_buf, local.color, &mut local.gdi_rgba).is_ok() {
+        rgba_to_bgra(&local.gdi_rgba, &mut local.gdi_bgra);
+    }
+}
+
+/// Dibuja mediante Direct3D 11; si el driver GPU se reinicia (`DEVICE_REMOVED`) intenta
+/// recrear el dispositivo una vez y, si vuelve a fallar, cae de forma transparente a GDI.
+unsafe fn render_d3d_or_fallback(hwnd: Hwnd, local: &mut WindowLocal, cw: i32, ch: i32, sync: u32) -> bool {
+    if cw <= 0 || ch <= 0 {
+        return local.d3d.is_some();
+    }
+    let Some(ref mut d3d) = local.d3d else {
+        return false;
+    };
+    match d3d.draw_and_present(cw as u32, ch as u32, sync) {
+        Ok(()) => true,
+        Err(false) => true,
+        Err(true) => {
+            // Reintentar una vez tras reinicio del driver GPU o cambio de sesión.
+            local.d3d = None;
+            if !local.d3d_failed
+                && let Ok(mut rebuilt) = D3d11Preview::new(hwnd, cw as u32, ch as u32)
+            {
+                if local.has_frame && !local.nv12_buf.is_empty() {
+                    let _ = rebuilt.upload_nv12(local.width, local.height, &local.nv12_buf, local.color);
+                }
+                if rebuilt.draw_and_present(cw as u32, ch as u32, 0).is_ok() {
+                    local.d3d = Some(rebuilt);
+                    return true;
+                }
+            }
+            // Fallback limpio a GDI sin congelar la ventana.
+            local.d3d_failed = true;
+            refresh_gdi_from_nv12(local);
+            unsafe {
+                InvalidateRect(hwnd, std::ptr::null(), 0);
+            }
+            false
+        }
+    }
+}
+
 unsafe extern "system" fn wnd_proc(hwnd: Hwnd, msg: u32, w_param: usize, l_param: isize) -> isize {
     unsafe {
         let ptr = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *mut WindowLocal;
@@ -903,6 +976,17 @@ unsafe extern "system" fn wnd_proc(hwnd: Hwnd, msg: u32, w_param: usize, l_param
                 let mmi = &mut *(l_param as *mut MinMaxInfo);
                 mmi.pt_min_track_size.x = 320;
                 mmi.pt_min_track_size.y = 240;
+                0
+            }
+            WM_SIZE => {
+                if !ptr.is_null() && w_param != SIZE_MINIMIZED {
+                    let local = &mut *ptr;
+                    if local.d3d.is_some() {
+                        let cw = (l_param & 0xFFFF) as i32;
+                        let ch = ((l_param >> 16) & 0xFFFF) as i32;
+                        let _ = render_d3d_or_fallback(hwnd, local, cw, ch, 0);
+                    }
+                }
                 0
             }
             WM_APP_SYNC => {
@@ -957,23 +1041,44 @@ unsafe extern "system" fn wnd_proc(hwnd: Hwnd, msg: u32, w_param: usize, l_param
                         && slot.width > 0
                         && slot.height > 0
                     {
-                        let had_frame = !local.bgra.is_empty();
                         let prev_landscape = local.width >= local.height;
                         let next_landscape = slot.width >= slot.height;
-                        if had_frame && prev_landscape != next_landscape && !local.fullscreen {
+                        if local.has_frame && prev_landscape != next_landscape && !local.fullscreen {
                             flipped_aspect = true;
                         }
                         local.width = slot.width;
                         local.height = slot.height;
-                        rgba_to_bgra(&slot.rgba, &mut local.bgra);
+                        local.color = slot.color;
+                        // Intercambio O(1) de buffers para retener el mutex < 1 μs.
+                        std::mem::swap(&mut local.nv12_buf, &mut slot.nv12);
                         slot.dirty = false;
+                        local.has_frame = true;
                         updated = true;
                     }
                     if flipped_aspect {
                         resize_for_orientation_change(hwnd, local.width, local.height);
                     }
                     if updated {
-                        InvalidateRect(hwnd, std::ptr::null(), 0);
+                        if let Some(ref mut d3d) = local.d3d {
+                            if d3d
+                                .upload_nv12(local.width, local.height, &local.nv12_buf, local.color)
+                                .is_ok()
+                            {
+                                let mut client = Rect::default();
+                                GetClientRect(hwnd, &mut client);
+                                let cw = client.right - client.left;
+                                let ch = client.bottom - client.top;
+                                let _ = render_d3d_or_fallback(hwnd, local, cw, ch, 1);
+                            } else {
+                                local.d3d = None;
+                                local.d3d_failed = true;
+                                refresh_gdi_from_nv12(local);
+                                InvalidateRect(hwnd, std::ptr::null(), 0);
+                            }
+                        } else {
+                            refresh_gdi_from_nv12(local);
+                            InvalidateRect(hwnd, std::ptr::null(), 0);
+                        }
                     }
                 }
                 0
@@ -987,8 +1092,12 @@ unsafe extern "system" fn wnd_proc(hwnd: Hwnd, msg: u32, w_param: usize, l_param
                 let ch = client.bottom - client.top;
 
                 if !ptr.is_null() {
-                    let local = &*ptr;
-                    if !local.bgra.is_empty() && local.width > 0 && local.height > 0 {
+                    let local = &mut *ptr;
+                    if local.d3d.is_some() && render_d3d_or_fallback(hwnd, local, cw, ch, 0) {
+                        EndPaint(hwnd, &ps);
+                        return 0;
+                    }
+                    if !local.gdi_bgra.is_empty() && local.width > 0 && local.height > 0 {
                         let (dx, dy, dw, dh) = fit_aspect_rect(cw, ch, local.width, local.height);
                         // Rellenar solo los márgenes laterales/verticales para evitar parpadeo.
                         if dy > 0 {
@@ -1012,7 +1121,7 @@ unsafe extern "system" fn wnd_proc(hwnd: Hwnd, msg: u32, w_param: usize, l_param
                                 bi_planes: 1,
                                 bi_bit_count: 32,
                                 bi_compression: BI_RGB,
-                                bi_size_image: local.bgra.len() as u32,
+                                bi_size_image: local.gdi_bgra.len() as u32,
                                 bi_x_pels_per_meter: 0,
                                 bi_y_pels_per_meter: 0,
                                 bi_clr_used: 0,
@@ -1032,7 +1141,7 @@ unsafe extern "system" fn wnd_proc(hwnd: Hwnd, msg: u32, w_param: usize, l_param
                             0,
                             local.width as i32,
                             local.height as i32,
-                            local.bgra.as_ptr() as *const c_void,
+                            local.gdi_bgra.as_ptr() as *const c_void,
                             &bmi,
                             DIB_RGB_COLORS,
                             SRCCOPY,

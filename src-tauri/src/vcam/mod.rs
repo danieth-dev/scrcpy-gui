@@ -141,6 +141,8 @@ pub(crate) fn build_v4l2_scrcpy_args(
 }
 
 #[cfg(target_os = "windows")]
+pub(crate) mod preview_d3d11;
+#[cfg(target_os = "windows")]
 mod preview_win;
 #[cfg(target_os = "windows")]
 pub(crate) mod win_mf;

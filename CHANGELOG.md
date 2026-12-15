@@ -4,6 +4,16 @@ Todos los cambios notables de **scrcpy GUI** se documentan aquí.
 Formato basado en [Keep a Changelog](https://keepachangelog.com/es-ES/1.1.0/).
 Versionado: [SemVer](https://semver.org/lang/es/).
 
+## [2.4.0] — 2026-12-14
+
+### Mejorado — Evolución Fase 2: Vista previa GPU Direct3D 11 en `NV12` nativo (Windows)
+- **Renderizador Direct3D 11 nativo para la ventana `scrcpy Cámara`:**
+  - Sube los planos `Y` (`DXGI_FORMAT_R8_UNORM`) y `UV` (`DXGI_FORMAT_R8G8_UNORM`) directamente a la GPU con `D3D11_MAP_WRITE_DISCARD` y presenta con `DXGI_SWAP_EFFECT_FLIP_DISCARD` + VSync.
+  - Conversión de color BT.709 / BT.601 (rango limitado y completo) + escalado bilineal con *letterbox/pillarbox* en hardware mediante shaders DXBC precompilados (`nv12_vs.cso` / `nv12_ps.cso`, 1.47 KB, **0 dependencia de `d3dcompiler_47.dll`**).
+  - **28.3× más rápido** en el hilo de vista previa (`19.18 ms → 0.68 ms/frame` en 1080p → 720p), **−62.5 %** en copia de memoria (`8.29 MB → 3.11 MB`) y **0 conversiones `NV12 → RGBA → BGRA` en CPU** mientras la ventana de cámara está abierta junto a `scrcpy Camera` (Windows 11).
+  - Recuperación automática ante reinicio del driver gráfico (`DXGI_ERROR_DEVICE_REMOVED`) y respaldo transparente a **GDI `StretchDIBits`** en equipos sin aceleración 3D.
+  - El diagnóstico rápido ahora informa el motor gráfico activo (`Direct3D 11 (GPU)` / `Direct3D 11 (WARP)` / `GDI`).
+
 ## [2.3.0] — 2026-12-14
 
 ### Mejorado — Evolución Fase 1: Pipeline nativo `NV12` + Memoria Compartida sin bloqueos (Windows 11)

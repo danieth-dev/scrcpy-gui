@@ -1525,7 +1525,15 @@ impl VcamManager {
                         ok_any = true;
                     }
 
-                    // 2. Comprobar bajo demanda si Unity DirectShow o la vista previa abierta necesitan RGBA.
+                    // 2. Vista previa «scrcpy Cámara» (Direct3D 11 GPU nativo en NV12, 0 conversión RGBA).
+                    if let Ok(guard) = preview_w.try_lock()
+                        && let Some(ref pv) = *guard
+                        && pv.is_visible_active()
+                    {
+                        pv.submit_nv12(w, h, frame_nv12, effective_color);
+                    }
+
+                    // 3. Unity DirectShow: convertir NV12 → RGBA solo si una app DirectShow lo pide (o sin Win11 MF).
                     let need_unity = if let Some(ref mut s) = sender {
                         let wanted_now = s.poll_want_event();
                         mf_w.is_none()
@@ -1535,13 +1543,8 @@ impl VcamManager {
                     } else {
                         false
                     };
-                    let need_preview = preview_w
-                        .try_lock()
-                        .ok()
-                        .and_then(|g| g.as_ref().map(|pv| pv.is_visible_active()))
-                        .unwrap_or(false);
 
-                    if need_unity || need_preview {
+                    if need_unity {
                         let rgba_slice: Option<&[u8]> = if is_paused && !privacy_cache.3.is_empty() {
                             Some(&privacy_cache.3)
                         } else if decoder::nv12_to_rgba_into(w, h, frame_nv12, effective_color, &mut rgba_scratch).is_ok() {
@@ -1549,19 +1552,11 @@ impl VcamManager {
                         } else {
                             None
                         };
-                        if let Some(rgba) = rgba_slice {
-                            if need_unity
-                                && let Some(ref mut s) = sender
-                                && s.send_frame(w as i32, h as i32, rgba)
-                            {
-                                ok_any = true;
-                            }
-                            if need_preview
-                                && let Ok(guard) = preview_w.try_lock()
-                                && let Some(ref pv) = *guard
-                            {
-                                pv.submit_rgba(w, h, rgba);
-                            }
+                        if let Some(rgba) = rgba_slice
+                            && let Some(ref mut s) = sender
+                            && s.send_frame(w as i32, h as i32, rgba)
+                        {
+                            ok_any = true;
                         }
                     }
 

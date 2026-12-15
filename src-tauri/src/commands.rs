@@ -223,6 +223,18 @@ pub async fn run_diagnostics(vcam: State<'_, VcamManager>) -> Result<serde_json:
                 }));
             }
         }
+
+        // 4b. Renderizador de vista previa GPU (Direct3D 11 / WARP / GDI)
+        let preview_backend = tokio::task::spawn_blocking(crate::vcam::preview_d3d11::probe_backend)
+            .await
+            .unwrap_or("GDI (respaldo CPU)");
+        summary.push(format!("Vista previa: {preview_backend}"));
+        checks.push(serde_json::json!({
+            "id": "preview_gpu",
+            "label": "Vista previa acelerada (GPU)",
+            "status": "ok",
+            "detail": preview_backend,
+        }));
     }
     #[cfg(not(target_os = "windows"))]
     {
