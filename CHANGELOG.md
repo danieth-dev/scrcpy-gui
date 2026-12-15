@@ -4,6 +4,18 @@ Todos los cambios notables de **scrcpy GUI** se documentan aquí.
 Formato basado en [Keep a Changelog](https://keepachangelog.com/es-ES/1.1.0/).
 Versionado: [SemVer](https://semver.org/lang/es/).
 
+## [2.2.1] — 2026-12-14
+
+### Corregido
+- **Corte de vídeo al apagar o bloquear la pantalla del teléfono:**
+  - En **Android 15+**, `--turn-screen-off` corta el flujo de vídeo de SurfaceFlinger; ahora **Apagar la pantalla del teléfono** viene desactivado por defecto (migrando automáticamente ajustes antiguos) y en Android 15+ mantiene la pantalla activa para nunca interrumpir la imagen. En Android ≤ 14, si un fabricante corta el vídeo al apagar la pantalla, la app detecta la ausencia de textura y reintenta automáticamente con pantalla activa.
+  - **Evitar que el teléfono se bloquee ahora funciona también por Wi-Fi (batería) y en modo Webcam:** además de `--stay-awake` (USB), aplica `--screen-off-timeout=3600` (y `--keep-active` en `scrcpy 4+` para *Pantalla*), restaurado automáticamente por `scrcpy` al cerrar o desconectar.
+  - **Recuperación automática ante bloqueos de cámara o pantalla en Webcam (Windows):** timeout de lectura (6 s) para detectar congelamientos silenciosos y reconexión automática conservando viva la cámara virtual de Windows 11 (`scrcpy Camera`) sin cortar la videollamada.
+  - Corregido el selector de la barra rápida de webcam cuando *Pantalla* y *Webcam* están activas al mismo tiempo en la misma tarjeta.
+
+### Cambiado
+- **Perfiles rápidos simplificados de 5 a 3 presets sin solapamiento:** **Máxima calidad** (*Automático*), **Equilibrado** (*1080p · diario, OBS y videollamadas*) y **Ligero / Fluido** (*720p · Wi-Fi lento, menos calor o juegos*), migrando automáticamente los perfiles anteriores (*Normal*, *Videollamadas*, *Transmisión*, *Juegos*).
+
 ## [2.2.0] — 2026-12-14
 
 ### Añadido — Bloque 1 (Experiencia Webcam Pro)

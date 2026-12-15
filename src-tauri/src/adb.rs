@@ -260,6 +260,35 @@ fn parse_probe_output(out: &str) -> ProbeData {
     data
 }
 
+fn cached_static_props(serial: &str) -> Option<StaticProps> {
+    static_props_cache().lock().unwrap().get(serial).cloned()
+}
+
+/// Extrae el número mayor de versión de Android (p. ej. `"15"` → `15`, `"16.1"` → `16`, `"8.1.0"` → `8`).
+pub fn parse_android_major(version: &str) -> Option<u32> {
+    let digits: String = version
+        .trim()
+        .chars()
+        .take_while(|c| c.is_ascii_digit())
+        .collect();
+    if digits.is_empty() {
+        None
+    } else {
+        digits.parse().ok()
+    }
+}
+
+/// Devuelve la versión mayor de Android (caché inmediata o `getprop ro.build.version.release`).
+pub async fn android_major_version(serial: &str) -> Option<u32> {
+    if let Some(cached) = static_props_cache().lock().unwrap().get(serial)
+        && let Some(v) = parse_android_major(&cached.android_version)
+    {
+        return Some(v);
+    }
+    let raw = adb_quiet(["-s", serial, "shell", "getprop", "ro.build.version.release"], 1500).await;
+    parse_android_major(&raw)
+}
+
 pub async fn describe_device(serial: &str, state: &str) -> DeviceInfo {
     let is_wifi = is_wifi_serial(serial);
 
@@ -268,7 +297,7 @@ pub async fn describe_device(serial: &str, state: &str) -> DeviceInfo {
         .and_then(|caps| caps.get(1))
         .map(|m| m.as_str().to_string());
 
-    let cached = static_props_cache().lock().unwrap().get(serial).cloned();
+    let cached = cached_static_props(serial);
 
     // Un único `adb shell` por dispositivo (compatible desde Android 5.0 con `echo`);
     // las propiedades fijas (modelo, marca, Android, serialno) se cachean.
@@ -667,5 +696,14 @@ __IP__
         let parsed = parse_probe_output(sample);
         assert_eq!(parsed.battery_level, "50");
         assert_eq!(parsed.ip, "10.0.0.77");
+    }
+
+    #[test]
+    fn parses_android_major_version() {
+        assert_eq!(parse_android_major("15"), Some(15));
+        assert_eq!(parse_android_major("16.1"), Some(16));
+        assert_eq!(parse_android_major("17\r\n"), Some(17));
+        assert_eq!(parse_android_major("8.1.0"), Some(8));
+        assert_eq!(parse_android_major(""), None);
     }
 }

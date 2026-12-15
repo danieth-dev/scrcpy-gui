@@ -207,41 +207,25 @@
           <div class="preset">
             <input type="radio" name="preset" id="p0" value="max" data-quality="max">
             <label for="p0">
-              <span class="preset-top"><svg class="ico"><use href="#i-bolt"/></svg><b>Máxima calidad</b></span>
-              <small>Lo mejor de tu teléfono</small>
+              <span class="preset-top"><svg class="ico"><use href="#i-bolt"/></svg><b data-i18n="presetMaxTitle">Máxima calidad</b></span>
+              <small data-i18n="presetMaxDesc">Lo mejor de tu teléfono</small>
               <span class="spec mono" id="specMax">Automático</span>
             </label>
           </div>
           <div class="preset">
-            <input type="radio" name="preset" id="p1" value="normal" data-cam-res="1080" data-cam-fps="30" data-scr-res="1080" data-scr-fps="60" data-br="8">
+            <input type="radio" name="preset" id="p1" value="balanced" data-cam-res="1080" data-cam-fps="30" data-scr-res="1080" data-scr-fps="60" data-br="12">
             <label for="p1">
-              <span class="preset-top"><svg class="ico"><use href="#i-phone"/></svg><b>Normal</b></span>
-              <small>Uso diario equilibrado</small>
-              <span class="spec mono">1080p · 30 fps</span>
+              <span class="preset-top"><svg class="ico"><use href="#i-balance"/></svg><b data-i18n="presetBalTitle">Equilibrado</b></span>
+              <small data-i18n="presetBalDesc">Diario, OBS y videollamadas</small>
+              <span class="spec mono">1080p · 30/60 fps</span>
             </label>
           </div>
           <div class="preset">
-            <input type="radio" name="preset" id="p2" value="calls" data-cam-res="720" data-cam-fps="30" data-scr-res="720" data-scr-fps="30" data-br="6">
+            <input type="radio" name="preset" id="p2" value="light" data-cam-res="720" data-cam-fps="30" data-scr-res="720" data-scr-fps="120" data-br="8">
             <label for="p2">
-              <span class="preset-top"><svg class="ico"><use href="#i-camera"/></svg><b>Videollamadas</b></span>
-              <small>Zoom, Meet, Teams</small>
-              <span class="spec mono">720p · 30 fps</span>
-            </label>
-          </div>
-          <div class="preset">
-            <input type="radio" name="preset" id="p3" value="stream" data-cam-res="1080" data-cam-fps="60" data-scr-res="1080" data-scr-fps="60" data-br="20">
-            <label for="p3">
-              <span class="preset-top"><svg class="ico"><use href="#i-monitor"/></svg><b>Transmisión</b></span>
-              <small>OBS, Twitch, YouTube</small>
-              <span class="spec mono" id="specStream">1080p · hasta 60 fps</span>
-            </label>
-          </div>
-          <div class="preset">
-            <input type="radio" name="preset" id="p4" value="games" data-cam-res="720" data-cam-fps="30" data-scr-res="720" data-scr-fps="120" data-br="16">
-            <label for="p4">
-              <span class="preset-top"><svg class="ico"><use href="#i-gamepad"/></svg><b>Juegos</b></span>
-              <small>Máxima fluidez en pantalla</small>
-              <span class="spec mono">720p · máx. fps</span>
+              <span class="preset-top"><svg class="ico"><use href="#i-gamepad"/></svg><b data-i18n="presetLightTitle">Ligero / Fluido</b></span>
+              <small data-i18n="presetLightDesc">Wi-Fi lento, menos calor o juegos</small>
+              <span class="spec mono" data-i18n="presetLightSpec">720p · máx. fluidez</span>
             </label>
           </div>
         </fieldset>
@@ -353,16 +337,20 @@
                 </label>
               </div>
               <div class="row">
-                <span class="lbl">Evitar que el teléfono se bloquee</span>
+                <span class="lbl">Evitar que el teléfono se bloquee
+                  <small class="row-hint">Mantiene el móvil despierto (USB y Wi-Fi) para evitar cortes de vídeo.</small>
+                </span>
                 <label class="switch">
                   <input type="checkbox" id="stayAwake" checked aria-label="Evitar bloqueo">
                   <i></i>
                 </label>
               </div>
               <div class="row">
-                <span class="lbl">Apagar la pantalla del teléfono</span>
+                <span class="lbl">Apagar la pantalla del teléfono
+                  <small class="row-hint">Solo en «Pantalla» (Android ≤ 14). En Android 15+ se mantiene activa porque el sistema corta el vídeo al apagarla.</small>
+                </span>
                 <label class="switch">
-                  <input type="checkbox" id="screenOff" checked aria-label="Apagar pantalla">
+                  <input type="checkbox" id="screenOff" aria-label="Apagar pantalla">
                   <i></i>
                 </label>
               </div>
@@ -443,7 +431,7 @@
 
         <footer class="about-bar">
           <div class="about-info">
-            <b>scrcpy GUI <span class="mono">v<span id="aboutVersion">2.2.0</span></span></b>
+            <b>scrcpy GUI <span class="mono">v<span id="aboutVersion">2.2.1</span></span></b>
             <span class="legal">Basado en scrcpy de Genymobile (Apache-2.0) y Unity Capture (MIT) · Ver THIRD_PARTY_LICENSES.md.</span>
           </div>
           <div class="about-actions">

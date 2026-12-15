@@ -70,6 +70,9 @@ pub struct ScrcpyOptions {
     /// En Linux, fuerza `SDL_VIDEODRIVER=x11` si Wayland falla al abrir la ventana.
     #[serde(default, skip_deserializing)]
     pub force_x11: bool,
+    /// Respaldo automático si `--turn-screen-off` bloquea la entrega de vídeo en el teléfono.
+    #[serde(default, skip_deserializing)]
+    pub force_screen_on: bool,
 }
 
 impl ScrcpyOptions {
@@ -90,6 +93,7 @@ impl ScrcpyOptions {
             wifi: false,
             show_window: false,
             always_on_top: self.always_on_top,
+            stay_awake: self.stay_awake,
         }
     }
 
@@ -392,6 +396,26 @@ impl ScrcpyManager {
                 return res;
             }
         }
+        // Si `--turn-screen-off` impidió recibir vídeo en el teléfono, reintentar con pantalla activa.
+        if !options.camera_only.unwrap_or(false)
+            && options.screen_off.unwrap_or(false)
+            && !options.force_screen_on
+            && res.error.as_deref() == Some("screen_off_no_video")
+        {
+            let _ = app.emit(
+                "device:alert",
+                serde_json::json!({
+                    "serial": serial,
+                    "message": "El teléfono cortó el vídeo al apagar su pantalla; reabriendo con pantalla activa para mantener la conexión."
+                }),
+            );
+            let mut safe_opts = options.clone();
+            safe_opts.force_screen_on = true;
+            res = self.launch_attempt(app.clone(), serial.clone(), safe_opts).await;
+            if res.ok {
+                return res;
+            }
+        }
         #[cfg(not(target_os = "windows"))]
         if !options.force_x11 && res.error.as_deref().is_some_and(should_retry_x11) {
             let mut x11_opts = options.clone();
@@ -462,6 +486,7 @@ impl ScrcpyManager {
 
         let mut applied_profile: Option<ResolvedProfile> = None;
         let mut applied_screen: Option<ScreenProfile> = None;
+        let mut used_turn_screen_off = false;
         let camera_only = options.camera_only.unwrap_or(false);
         if camera_only {
             if scrcpy_ver < (2, 2) {
@@ -485,6 +510,9 @@ impl ScrcpyManager {
             }
             args.push("--video-source=camera".to_string());
             args.push("--no-audio".to_string());
+            if options.stay_awake.unwrap_or(true) && scrcpy_ver >= (2, 0) {
+                args.push("--screen-off-timeout=3600".to_string());
+            }
             match &p.camera_id {
                 Some(id) => args.push(format!("--camera-id={id}")),
                 None => args.push(format!("--camera-facing={}", p.facing)),
@@ -522,7 +550,26 @@ impl ScrcpyManager {
                 sp.codec = "h264".into();
                 sp.encoder = None;
             }
-            append_screen_args(&mut args, &options, &sp, scrcpy_ver, compatible);
+            let want_screen_off = options.screen_off.unwrap_or(false) && !options.force_screen_on;
+            let allow_screen_off = if want_screen_off {
+                let android_major = crate::adb::android_major_version(&serial).await;
+                if android_major.is_some_and(|v| v >= 15) {
+                    let _ = app.emit(
+                        "device:alert",
+                        serde_json::json!({
+                            "serial": serial,
+                            "message": "En Android 15+ apagar la pantalla física corta el vídeo; manteniendo pantalla activa para no interrumpir la señal."
+                        }),
+                    );
+                    false
+                } else {
+                    true
+                }
+            } else {
+                false
+            };
+            used_turn_screen_off = allow_screen_off;
+            append_screen_args(&mut args, &options, &sp, scrcpy_ver, compatible, allow_screen_off);
             applied_screen = Some(sp);
         }
 
@@ -622,9 +669,15 @@ impl ScrcpyManager {
         }
 
         // Comprobar arranque inmediato antes de registrar la sesión, evitando eventos
-        // `scrcpy:stopped` falsos si hace falta reintento a 30 fps o modo compatible.
-        // En cámara >30 fps se espera un poco más (hasta 1,8 s) o hasta recibir Texture.
-        let checks = if applied_profile.as_ref().is_some_and(|p| p.fps > 30) { 12 } else { 6 };
+        // `scrcpy:stopped` falsos si hace falta reintento a 30 fps, sin screen-off o modo compatible.
+        // En cámara >30 fps o con `--turn-screen-off` esperamos hasta recibir `INFO: Texture:`.
+        let checks = if used_turn_screen_off {
+            16
+        } else if applied_profile.as_ref().is_some_and(|p| p.fps > 30) {
+            12
+        } else {
+            6
+        };
         for _ in 0..checks {
             if got_texture.load(Ordering::Relaxed) {
                 break;
@@ -647,6 +700,17 @@ impl ScrcpyManager {
                     }),
                 };
             }
+        }
+        if used_turn_screen_off && !got_texture.load(Ordering::Relaxed) {
+            // El teléfono aceptó la conexión pero no entregó vídeo tras apagar la pantalla física.
+            let _ = child.kill().await;
+            return LaunchResult {
+                profile: applied_profile,
+                screen_profile: applied_screen,
+                ok: false,
+                pid: None,
+                error: Some("screen_off_no_video".into()),
+            };
         }
 
         // Registrar sesión activa
@@ -962,11 +1026,21 @@ fn append_screen_args(
     sp: &ScreenProfile,
     scrcpy_ver: (u32, u32),
     compatible: bool,
+    allow_screen_off: bool,
 ) {
     if options.stay_awake.unwrap_or(false) {
         args.push("--stay-awake".to_string());
+        if scrcpy_ver >= (2, 0) {
+            // `--stay-awake` solo actúa enchufado; `--screen-off-timeout` también evita el
+            // bloqueo automático por Wi-Fi con batería (y scrcpy restaura el valor al cerrar).
+            args.push("--screen-off-timeout=3600".to_string());
+        }
+        if scrcpy_ver >= (4, 0) && !allow_screen_off {
+            // Simula actividad periódica para evitar suspensión/pantalla negra en Android 15–17.
+            args.push("--keep-active".to_string());
+        }
     }
-    if options.screen_off.unwrap_or(false) {
+    if allow_screen_off {
         args.push("--turn-screen-off".to_string());
     }
     if options.always_on_top.unwrap_or(false) {
@@ -1047,24 +1121,31 @@ mod tests {
         };
 
         let mut args1 = Vec::new();
-        append_screen_args(&mut args1, &opts, &sp, (1, 25), false);
+        append_screen_args(&mut args1, &opts, &sp, (1, 25), false, false);
         assert!(args1.contains(&"--bit-rate=16M".to_string()));
         assert!(args1.contains(&"--rotation=1".to_string()));
         assert!(args1.contains(&"--always-on-top".to_string()));
         assert!(args1.contains(&"--record=C:/Videos/test.mp4".to_string()));
+        assert!(!args1.contains(&"--screen-off-timeout=3600".to_string()));
         assert!(!args1.contains(&"--no-audio".to_string()));
         assert!(!args1.iter().any(|a| a.starts_with("--video-")));
 
         let mut args24 = Vec::new();
-        append_screen_args(&mut args24, &opts, &sp, (2, 4), false);
+        append_screen_args(&mut args24, &opts, &sp, (2, 4), false, true);
         assert!(args24.contains(&"--no-audio".to_string()));
         assert!(args24.contains(&"--display-orientation=90".to_string()));
         assert!(args24.contains(&"--video-bit-rate=16M".to_string()));
+        assert!(args24.contains(&"--screen-off-timeout=3600".to_string()));
+        assert!(args24.contains(&"--turn-screen-off".to_string()));
+        assert!(!args24.contains(&"--keep-active".to_string()));
         assert!(!args24.iter().any(|a| a.starts_with("--video-buffer")));
 
-        let mut args31 = Vec::new();
-        append_screen_args(&mut args31, &opts, &sp, (3, 1), false);
-        assert!(args31.contains(&"--orientation".to_string()));
-        assert!(args31.contains(&"--video-codec=h265".to_string()));
+        let mut args41 = Vec::new();
+        append_screen_args(&mut args41, &opts, &sp, (4, 1), false, false);
+        assert!(args41.contains(&"--orientation".to_string()));
+        assert!(args41.contains(&"--video-codec=h265".to_string()));
+        assert!(args41.contains(&"--keep-active".to_string()));
+        assert!(args41.contains(&"--screen-off-timeout=3600".to_string()));
+        assert!(!args41.contains(&"--turn-screen-off".to_string()));
     }
 }

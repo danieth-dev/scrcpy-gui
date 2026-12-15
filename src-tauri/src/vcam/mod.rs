@@ -69,6 +69,7 @@ pub(crate) fn pick_preferred_loopback(candidates: &[(String, String)]) -> Option
 
 /// Construye los argumentos de `scrcpy` para alimentar un dispositivo `v4l2loopback` en Linux.
 #[cfg_attr(target_os = "windows", allow(dead_code))]
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn build_v4l2_scrcpy_args(
     serial: &str,
     v4l2_sink: &str,
@@ -77,6 +78,7 @@ pub(crate) fn build_v4l2_scrcpy_args(
     compatible: bool,
     show_window: bool,
     always_on_top: bool,
+    stay_awake: bool,
 ) -> Vec<String> {
     let mut args = vec![
         "-s".to_string(),
@@ -85,6 +87,10 @@ pub(crate) fn build_v4l2_scrcpy_args(
         "--no-audio".to_string(),
         format!("--v4l2-sink={v4l2_sink}"),
     ];
+    if stay_awake && scrcpy_ver >= (2, 0) {
+        // Mantiene el teléfono despierto tanto en USB como en Wi-Fi (scrcpy restaura el valor al salir).
+        args.push("--screen-off-timeout=3600".to_string());
+    }
     if show_window {
         args.push("--window-title".to_string());
         args.push("scrcpy Cámara".to_string());
@@ -195,22 +201,24 @@ mod tests {
             verified: true,
             throttle: 0,
         };
-        let args = build_v4l2_scrcpy_args("SER123", "/dev/video10", &prof, (4, 1), false, false, false);
+        let args = build_v4l2_scrcpy_args("SER123", "/dev/video10", &prof, (4, 1), false, false, false, true);
         assert!(args.contains(&"--no-window".to_string()));
         assert!(args.contains(&"--v4l2-sink=/dev/video10".to_string()));
+        assert!(args.contains(&"--screen-off-timeout=3600".to_string()));
         assert!(args.contains(&"--camera-id=1".to_string()));
         assert!(args.contains(&"--camera-size=1920x1080".to_string()));
         assert!(args.contains(&"--camera-fps=60".to_string()));
         assert!(args.contains(&"--capture-orientation=flip90".to_string()));
         assert!(args.contains(&"--video-encoder=c2.android.hevc.encoder".to_string()));
 
-        let windowed = build_v4l2_scrcpy_args("SER123", "/dev/video10", &prof, (4, 1), false, true, true);
+        let windowed = build_v4l2_scrcpy_args("SER123", "/dev/video10", &prof, (4, 1), false, true, true, false);
         assert!(!windowed.contains(&"--no-window".to_string()));
+        assert!(!windowed.contains(&"--screen-off-timeout=3600".to_string()));
         assert!(windowed.contains(&"--window-title".to_string()));
         assert!(windowed.contains(&"--always-on-top".to_string()));
         assert!(windowed.contains(&"--v4l2-sink=/dev/video10".to_string()));
 
-        let compat = build_v4l2_scrcpy_args("SER123", "/dev/video10", &prof, (3, 1), true, false, false);
+        let compat = build_v4l2_scrcpy_args("SER123", "/dev/video10", &prof, (3, 1), true, false, false, true);
         assert!(compat.contains(&"--video-codec=h264".to_string()));
         assert!(!compat.iter().any(|a| a.starts_with("--video-encoder=")));
         assert!(!compat.iter().any(|a| a.starts_with("--video-codec-options=")));

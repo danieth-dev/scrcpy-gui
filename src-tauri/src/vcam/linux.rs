@@ -516,6 +516,7 @@ impl VcamManager {
             compatible,
             request.show_window,
             request.always_on_top.unwrap_or(false),
+            request.stay_awake.unwrap_or(true),
         );
         let mut cmd = Command::new(&scrcpy_path);
         sanitize_host_cmd(&mut cmd);

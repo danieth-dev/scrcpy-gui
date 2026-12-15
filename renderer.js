@@ -92,7 +92,6 @@
   const autoBadge = $('autoBadge');
   const capsHint = $('capsHint');
   const specMax = $('specMax');
-  const specStream = $('specStream');
   const camFpsHint = $('camFpsHint');
   const sliderBr = $('br');
   const sliderZoom = $('zoom');
@@ -151,6 +150,7 @@
   // ── 3. Persistencia de Ajustes y Recientes ─────────────────────────
   function defaultSettings() {
     return {
+      settingsVersion: 2,
       quality: 'max',      // 'max' = lo mejor que dé el teléfono; 'custom' = elegido
       preset: 'max',
       maxSize: 0,          // cámara: altura (0 = máxima del teléfono)
@@ -163,7 +163,7 @@
       noAudio: false,
       alwaysOnTop: false,
       stayAwake: true,
-      screenOff: true,
+      screenOff: false,
       cameraFacing: 'front',
       orientation: '0',
       cameraMirror: false,
@@ -181,6 +181,13 @@
   const I18N_EN = {
     scanDevices: 'Scan phones',
     troubleshoot: 'Having trouble? Diagnostics',
+    presetMaxTitle: 'Max quality',
+    presetMaxDesc: 'Best your phone can do',
+    presetBalTitle: 'Balanced',
+    presetBalDesc: 'Daily use, OBS & calls',
+    presetLightTitle: 'Light / Smooth',
+    presetLightDesc: 'Slow Wi-Fi, cooler or gaming',
+    presetLightSpec: '720p · max smoothness',
     autoReconnectWifiLbl: 'Auto-reconnect over Wi-Fi',
     autoReconnectWifiHint: 'Automatically connects paired phones when detected on your network (Android 11+).',
     languageLbl: 'Language',
@@ -195,6 +202,13 @@
   const I18N_ES = {
     scanDevices: 'Buscar teléfonos',
     troubleshoot: '¿Problemas? Diagnóstico',
+    presetMaxTitle: 'Máxima calidad',
+    presetMaxDesc: 'Lo mejor de tu teléfono',
+    presetBalTitle: 'Equilibrado',
+    presetBalDesc: 'Diario, OBS y videollamadas',
+    presetLightTitle: 'Ligero / Fluido',
+    presetLightDesc: 'Wi-Fi lento, menos calor o juegos',
+    presetLightSpec: '720p · máx. fluidez',
     autoReconnectWifiLbl: 'Reconectar automáticamente por Wi-Fi',
     autoReconnectWifiHint: 'Conecta solo teléfonos ya vinculados al detectarlos en tu red (Android 11+).',
     languageLbl: 'Idioma',
@@ -272,6 +286,24 @@
       }
       if (!['0', 'vertical'].includes(String(merged.orientation))) {
         merged.orientation = '0';
+      }
+      // v2.2.1: consolidar 5 presets en 3 sin solapamiento (max / balanced / light)
+      // y desactivar el antiguo valor por defecto `screenOff: true` que cortaba el vídeo en Android 15+.
+      let migrated = false;
+      if (merged.preset === 'normal' || merged.preset === 'stream') {
+        merged.preset = 'balanced';
+        migrated = true;
+      } else if (merged.preset === 'calls' || merged.preset === 'games') {
+        merged.preset = 'light';
+        migrated = true;
+      }
+      if (!(Number(parsed.settingsVersion) >= 2)) {
+        merged.screenOff = false;
+        merged.settingsVersion = 2;
+        migrated = true;
+      }
+      if (migrated) {
+        try { localStorage.setItem('scrcpy_gui_settings', JSON.stringify(merged)); } catch (_) {}
       }
       return merged;
     } catch (_) {
@@ -801,7 +833,7 @@
       }
 
       // Eventos de la barra rápida de webcam en vivo
-      const vcamBar = card.querySelector('.vcam-bar');
+      const vcamBar = card.querySelector('.vcam-bar:not(.screen-bar)');
       if (vcamBar) {
         vcamBar.querySelectorAll('.vcam-ctrl').forEach((btn) => {
           btn.addEventListener('click', () => handleLiveVcamControl(btn.dataset.vc));
@@ -2056,6 +2088,7 @@
 
     const preset = [...presetRadios].find((r) => r.checked);
     state.settings = {
+      settingsVersion: 2,
       quality: preset && preset.value === 'max' ? 'max' : 'custom',
       preset: preset ? preset.value : null,
       maxSize: selCamRes && selCamRes.value !== '' ? parseInt(selCamRes.value, 10) : 0,
@@ -2073,7 +2106,7 @@
       noAudio: chkAudioEnabled ? !chkAudioEnabled.checked : false,
       alwaysOnTop: chkAlwaysOnTop ? chkAlwaysOnTop.checked : false,
       stayAwake: chkStayAwake ? chkStayAwake.checked : true,
-      screenOff: chkScreenOff ? chkScreenOff.checked : true,
+      screenOff: chkScreenOff ? chkScreenOff.checked : false,
       deviceProtection: chkProtection ? chkProtection.checked : true,
       autoConnectAction: getRadioVal(autoActionRadios, 'none'),
       autoWifiOnUsb: chkAutoWifiOnUsb ? chkAutoWifiOnUsb.checked : false,
@@ -2355,16 +2388,6 @@
       ...cam.sizes.map(([w, h]) => ({ value: h, label: `${tierName(h)} · ${fmtSize(w, h)}` })),
     ], s.maxSize ?? 0);
     syncCamFpsForResolution(cam, s.maxFps || 30, !!camList);
-
-    if (specStream) {
-      if (camList) {
-        const info1080 = fpsInfoForCamSize(cam, 1080);
-        const topFps = Math.max(...info1080.fps, 30);
-        specStream.textContent = `1080p · ${topFps} fps`;
-      } else {
-        specStream.textContent = '1080p · hasta 60 fps';
-      }
-    }
 
     const so = res && res.screenOptions ? res.screenOptions : null;
     const native = so ? so.sizes[0] : null;

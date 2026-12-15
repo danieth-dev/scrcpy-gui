@@ -752,6 +752,9 @@ pub struct ProfileRequest {
     /// Mantener la ventana `scrcpy Cámara` siempre encima de otras ventanas.
     #[serde(rename = "alwaysOnTop", default)]
     pub always_on_top: Option<bool>,
+    /// Evitar que el teléfono se bloquee/duerma mientras la cámara está activa (default: true).
+    #[serde(rename = "stayAwake", default)]
+    pub stay_awake: Option<bool>,
 }
 
 /// ¿Serial de una conexión inalámbrica? (IP:puerto o adb-tls por mDNS)

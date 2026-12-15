@@ -496,6 +496,7 @@ const RECONNECT_WAIT_DEVICE: Duration = Duration::from_secs(20);
 
 /// Función normal (no async) para cortar el ciclo de tipos
 /// start -> supervisor -> reconexión -> start.
+#[allow(clippy::too_many_arguments)]
 fn schedule_reconnect(
     mgr: VcamManager,
     serial: String,
@@ -504,10 +505,12 @@ fn schedule_reconnect(
     first_error: String,
     cancel: Arc<AtomicBool>,
     preview: Option<Arc<PreviewWindow>>,
+    mf_vcam: Option<Arc<MfVirtualCamSession>>,
 ) {
-    tokio::spawn(reconnect_task(mgr, serial, request, app, first_error, cancel, preview));
+    tokio::spawn(reconnect_task(mgr, serial, request, app, first_error, cancel, preview, mf_vcam));
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn reconnect_task(
     mgr: VcamManager,
     serial: String,
@@ -516,20 +519,22 @@ async fn reconnect_task(
     first_error: String,
     cancel: Arc<AtomicBool>,
     mut preview: Option<Arc<PreviewWindow>>,
+    mut mf_vcam: Option<Arc<MfVirtualCamSession>>,
 ) {
     let tools = profile::tools();
     let mut last = first_error;
 
-    let cancelled = |app: &AppHandle, pv: &mut Option<Arc<PreviewWindow>>| {
+    let cancelled = |app: &AppHandle, pv: &mut Option<Arc<PreviewWindow>>, mf: &mut Option<Arc<MfVirtualCamSession>>| {
         if let Some(p) = pv.take() {
             p.close();
         }
+        let _ = mf.take();
         let _ = app.emit("vcam:stopped", serde_json::json!({ "serial": serial, "error": null }));
     };
 
     for attempt in 1..=RECONNECT_ATTEMPTS {
         if preview.as_ref().is_some_and(|p| p.is_closed()) {
-            cancelled(&app, &mut preview);
+            cancelled(&app, &mut preview, &mut mf_vcam);
             return;
         }
         let _ = app.emit(
@@ -541,17 +546,20 @@ async fn reconnect_task(
             Err(_) => false,
         };
         if cancel.load(Ordering::SeqCst) || preview.as_ref().is_some_and(|p| p.is_closed()) {
-            cancelled(&app, &mut preview);
+            cancelled(&app, &mut preview, &mut mf_vcam);
             return;
         }
         if online {
             // Dar un respiro a adb/cámara tras volver.
             tokio::time::sleep(Duration::from_secs(1)).await;
             if cancel.load(Ordering::SeqCst) || preview.as_ref().is_some_and(|p| p.is_closed()) {
-                cancelled(&app, &mut preview);
+                cancelled(&app, &mut preview, &mut mf_vcam);
                 return;
             }
-            match mgr.start_inner(serial.clone(), request.clone(), app.clone(), None, preview.clone(), None).await {
+            match mgr
+                .start_inner(serial.clone(), request.clone(), app.clone(), None, preview.clone(), mf_vcam.clone())
+                .await
+            {
                 Ok(p) => {
                     {
                         let mut st = mgr.state.lock().await;
@@ -562,7 +570,7 @@ async fn reconnect_task(
                     }
                     if cancel.load(Ordering::SeqCst) {
                         let _ = mgr.stop().await;
-                        cancelled(&app, &mut preview);
+                        cancelled(&app, &mut preview, &mut mf_vcam);
                         return;
                     }
                     let _ = app.emit("vcam:reconnected", serde_json::json!({ "serial": serial, "profile": p }));
@@ -577,7 +585,7 @@ async fn reconnect_task(
         }
         tokio::time::sleep(Duration::from_secs(2)).await;
         if cancel.load(Ordering::SeqCst) || preview.as_ref().is_some_and(|p| p.is_closed()) {
-            cancelled(&app, &mut preview);
+            cancelled(&app, &mut preview, &mut mf_vcam);
             return;
         }
     }
@@ -585,6 +593,7 @@ async fn reconnect_task(
     if let Some(p) = preview.take() {
         p.close();
     }
+    let _ = mf_vcam.take();
     let msg = format!("Se perdió la conexión y no se pudo recuperar: {last}");
     {
         let mut st = mgr.state.lock().await;
@@ -604,6 +613,7 @@ fn schedule_fps_fallback(
     app: AppHandle,
     started_at_ms: u64,
     preview: Option<Arc<PreviewWindow>>,
+    mf_vcam: Option<Arc<MfVirtualCamSession>>,
 ) {
     tokio::spawn(async move {
         match Box::pin(mgr.start_inner(
@@ -612,7 +622,7 @@ fn schedule_fps_fallback(
             app.clone(),
             Some(started_at_ms),
             preview.clone(),
-            None,
+            mf_vcam.clone(),
         ))
         .await
         {
@@ -626,6 +636,7 @@ fn schedule_fps_fallback(
                 if let Some(p) = preview {
                     p.close();
                 }
+                drop(mf_vcam);
                 let _ = app.emit(
                     "vcam:stopped",
                     serde_json::json!({ "serial": serial, "error": e }),
@@ -1185,9 +1196,16 @@ impl VcamManager {
         } else {
             " video_codec_options=low-latency=1,max-bframes=0"
         };
+        // Evitar que Android bloquee la pantalla o suspenda la cámara en sesiones largas
+        // (funciona en USB y Wi-Fi; `CleanUp` del servidor restaura los valores al salir).
+        let awake_opts = if request.stay_awake.unwrap_or(true) {
+            " stay_awake=true screen_off_timeout=3600000"
+        } else {
+            ""
+        };
         let server_cmd = format!(
             "CLASSPATH={DEVICE_SERVER_PATH} app_process / com.genymobile.scrcpy.Server {version} \
-             scid={scid} log_level=info tunnel_forward=true audio=false control=false cleanup=true \
+             scid={scid} log_level=info tunnel_forward=true audio=false control=false cleanup=true{awake_opts} \
              send_device_meta=false send_frame_meta=true send_stream_meta=false send_dummy_byte=true video_source=camera {cam_opts} {codec_opts}{extra_opts}"
         );
 
@@ -1231,11 +1249,12 @@ impl VcamManager {
                 return Err((e, Some(Box::new(prof))));
             }
         };
-        // Socket bloqueante para el hilo de decodificación; un clon permite
-        // cerrarlo desde fuera para detenerlo.
+        // Socket bloqueante con timeout de lectura (6 s) para detectar bloqueos silenciosos
+        // de cámara/pantalla en Android y reconectar automáticamente; un clon permite cerrarlo.
         let (sock, sock_ctl) = match socket
             .into_std()
             .and_then(|s| s.set_nonblocking(false).map(|_| s))
+            .and_then(|s| s.set_read_timeout(Some(Duration::from_secs(6))).map(|_| s))
             .and_then(|s| s.try_clone().map(|c| (s, c)))
         {
             Ok(v) => v,
@@ -1435,7 +1454,8 @@ impl VcamManager {
         let prof_for_sup = prof.clone();
         let preview_w = preview_slot.clone();
         let preview_sup = preview_slot;
-        let mf_w = mf_vcam;
+        let mf_w = mf_vcam.clone();
+        let mf_sup = mf_vcam;
         let tray_flags_w = self.tray_flags.clone();
         tokio::spawn(async move {
             // Hilo dedicado: socket -> decodificar -> RGBA (+ espejo/pausa en vivo) -> Unity + vista previa.
@@ -1564,9 +1584,9 @@ impl VcamManager {
 
             let will_reconnect = !will_fallback_fps
                 && !quiet.load(Ordering::SeqCst)
-                && error
-                    .as_ref()
-                    .is_some_and(|err| started.elapsed() > RECONNECT_MIN_UPTIME && !err.contains("Camera disconnected"));
+                && error.is_some()
+                && started.elapsed() > RECONNECT_MIN_UPTIME
+                && got_frame.load(Ordering::Relaxed);
 
             let reconnect_cancel = {
                 let mut st = mgr.state.lock().await;
@@ -1599,16 +1619,17 @@ impl VcamManager {
                         )
                     }),
                 );
-                schedule_fps_fallback(mgr, serial, request, app, started_at_ms, active_preview);
+                schedule_fps_fallback(mgr, serial, request, app, started_at_ms, active_preview, mf_sup);
             } else if !quiet.load(Ordering::SeqCst) {
-                // Corte inesperado tras funcionar un rato (cable, cargador,
-                // Wi-Fi): reconectar solo en vez de dejar la cámara caída.
+                // Corte inesperado tras funcionar un rato (cable, bloqueo de pantalla,
+                // Wi-Fi): reconectar manteniendo viva la cámara virtual de Windows 11.
                 if let (Some(err), Some(cancel)) = (error.clone(), reconnect_cancel) {
-                    schedule_reconnect(mgr, serial, request, app, err, cancel, active_preview);
+                    schedule_reconnect(mgr, serial, request, app, err, cancel, active_preview, mf_sup);
                 } else {
                     if let Some(pv) = active_preview {
                         pv.close();
                     }
+                    drop(mf_sup);
                     crate::refresh_tray(&app);
                     let _ = app.emit(
                         "vcam:stopped",

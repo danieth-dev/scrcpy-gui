@@ -349,10 +349,12 @@ pub fn run_stream(
     let mut frames = 0u64;
     loop {
         if let Err(e) = sock.read_exact(&mut header) {
-            return if e.kind() == std::io::ErrorKind::UnexpectedEof {
-                Err("El teléfono cerró la conexión".into())
-            } else {
-                Err(format!("Error de transmisión: {e}"))
+            return match e.kind() {
+                std::io::ErrorKind::UnexpectedEof => Err("El teléfono cerró la conexión".into()),
+                std::io::ErrorKind::TimedOut | std::io::ErrorKind::WouldBlock => {
+                    Err("El vídeo dejó de enviar fotogramas (pantalla apagada/bloqueada o corte de red)".into())
+                }
+                _ => Err(format!("Error de transmisión: {e}")),
             };
         }
         let pts_flags = u64::from_be_bytes(header[0..8].try_into().unwrap());
@@ -361,7 +363,14 @@ pub fn run_stream(
             return Err(format!("Paquete de vídeo inválido ({size} bytes)"));
         }
         payload.resize(size, 0);
-        sock.read_exact(&mut payload).map_err(|e| format!("Error de transmisión: {e}"))?;
+        if let Err(e) = sock.read_exact(&mut payload) {
+            return match e.kind() {
+                std::io::ErrorKind::TimedOut | std::io::ErrorKind::WouldBlock => {
+                    Err("El vídeo dejó de enviar fotogramas (pantalla apagada/bloqueada o corte de red)".into())
+                }
+                _ => Err(format!("Error de transmisión: {e}")),
+            };
+        }
 
         if pts_flags & PACKET_FLAG_CONFIG != 0 {
             config.clear();

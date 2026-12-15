@@ -980,7 +980,7 @@ dialog.modal.modal-wide {
 /* ===== 6. PRESETS Y AJUSTES EN VIVO ===== */
 .presets {
   display: grid;
-  grid-template-columns: repeat(5, 1fr);
+  grid-template-columns: repeat(3, 1fr);
   gap: var(--s3);
   border: 0;
   padding: 0;
@@ -1640,7 +1640,7 @@ dialog.modal[open]::backdrop {
 }
 
 @media (max-width: 760px) {
-  .presets { grid-template-columns: repeat(2, 1fr); }
+  .presets { grid-template-columns: 1fr; }
   .steps { grid-template-columns: 1fr; }
 }
 
