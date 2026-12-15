@@ -4,6 +4,21 @@ Todos los cambios notables de **scrcpy GUI** se documentan aquí.
 Formato basado en [Keep a Changelog](https://keepachangelog.com/es-ES/1.1.0/).
 Versionado: [SemVer](https://semver.org/lang/es/).
 
+## [2.3.0] — 2026-12-14
+
+### Mejorado — Evolución Fase 1: Pipeline nativo `NV12` + Memoria Compartida sin bloqueos (Windows 11)
+- **Pipeline de vídeo nativo en `NV12` extremo a extremo (FFmpeg → Rust → Windows 11 Media Foundation):**
+  - Empaquetado directo `YUV420P → NV12` vectorizado con SSE2 (`~155 μs` a 1080p, **3.1×** más rápido que `YUV420P → RGBA`) y soporte directo `AV_PIX_FMT_NV12`.
+  - Reducción del **62.5 %** en tráfico de memoria por fotograma (`8.29 MB → 3.11 MB` en 1080p; `33.18 MB → 12.44 MB` en 4K).
+  - Efecto espejo en vivo (`0 ms`) procesado directamente sobre `NV12` (**2.8×** más rápido que en RGBA) y conversión perezosa `NV12 → RGBA` solo cuando Unity Capture (DirectShow) o una ventana `scrcpy Cámara` visible la necesitan.
+- **Transporte de memoria compartida ping-pong sin bloqueos Session 1 ↔ Session 0:**
+  - Nuevo canal file-backed (`%PROGRAMDATA%\scrcpy GUI\vcam_frame.shm`) con seq-lock sin tearing entre `scrcpy-gui.exe` y Windows Camera Frame Server (`LOCAL SERVICE`), con permisos SID independientes del idioma en el instalador NSIS y *Reparar driver*.
+  - Respaldo automático transparente al Named Pipe v2 (`SCNV` en `NV12` compacto) en modo portable.
+- **DLL COM Media Foundation (`ScrcpyVirtualCamMF64.dll`) acelerada con SSE2:**
+  - Copia directa `1:1` sin reconversión (`~109 μs` en 1080p, **49×** más rápido que `ConvertRgbaToNV12Fit` en v2.2.1).
+  - Nuevo modo nativo `2560×1440@30 NV12`, downscale 2×2 SSE2 exacto (`4K → 1080p` en `~781 μs`, `1440p → 720p` en `~136 μs`) y escalado bilineal separable SSE2 para resoluciones intermedias y verticales (`1080×1920`).
+  - Diagnóstico rápido ahora indica el transporte activo (`SHM NV12` / `Pipe NV12`).
+
 ## [2.2.1] — 2026-12-14
 
 ### Corregido

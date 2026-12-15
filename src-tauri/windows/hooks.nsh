@@ -5,6 +5,9 @@
 ; regsvr32 de 32 bits detecta la DLL de 64 bits y delega en el de 64 bits.
 
 !macro NSIS_HOOK_POSTINSTALL
+  DetailPrint "Preparando canal de memoria compartida NV12 (scrcpy Camera)..."
+  CreateDirectory "$COMMONAPPDATA\scrcpy GUI"
+  ExecWait '"$WINDIR\System32\icacls.exe" "$COMMONAPPDATA\scrcpy GUI" /grant "*S-1-5-19:(OI)(CI)M" /grant "*S-1-5-11:(OI)(CI)M" /T /Q'
   DetailPrint "Registrando cámara virtual de Windows 11 (scrcpy Camera)..."
   IfFileExists "$INSTDIR\vendor\ScrcpyVirtualCamMF64.dll" 0 +2
     ExecWait '"$WINDIR\System32\regsvr32.exe" /s "$INSTDIR\vendor\ScrcpyVirtualCamMF64.dll"'
@@ -23,5 +26,7 @@
     ExecWait '"$WINDIR\System32\regsvr32.exe" /u /s "$INSTDIR\vendor\UnityCaptureFilter64.dll"'
   IfFileExists "$INSTDIR\vendor\UnityCaptureFilter32.dll" 0 +2
     ExecWait '"$WINDIR\SysWOW64\regsvr32.exe" /u /s "$INSTDIR\vendor\UnityCaptureFilter32.dll"'
+  Delete "$COMMONAPPDATA\scrcpy GUI\vcam_frame.shm"
+  RMDir "$COMMONAPPDATA\scrcpy GUI"
   DeleteRegValue HKCU "Software\Microsoft\Windows\CurrentVersion\Run" "scrcpy GUI"
 !macroend

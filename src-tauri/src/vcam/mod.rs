@@ -145,7 +145,7 @@ mod preview_win;
 #[cfg(target_os = "windows")]
 pub(crate) mod win_mf;
 #[cfg(target_os = "windows")]
-mod win;
+pub(crate) mod win;
 #[cfg(target_os = "windows")]
 pub use win::VcamManager;
 

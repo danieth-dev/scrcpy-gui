@@ -1,8 +1,10 @@
 // ScrcpyVirtualCamMF.cpp
 // Windows 11 Media Foundation Virtual Camera COM Media Source ("scrcpy Camera").
 // Exposes IMFActivate -> IMFMediaSourceEx + IMFMediaStream2 + IMFSampleAllocatorControl + IKsControl.
-// Receives RGBA frames from scrcpy-gui.exe (Session 1) over Named Pipe \\.\pipe\ScrcpyGuiCamMF
-// into Windows Camera Frame Server (Session 0, NT AUTHORITY\LOCAL SERVICE).
+// Receives compact NV12 frames from scrcpy-gui.exe (Session 1) into Windows Camera Frame Server
+// (Session 0, NT AUTHORITY\LOCAL SERVICE) via:
+//   1. Primary (v2.3+): Lock-free ping-pong file-backed Shared Memory (%PROGRAMDATA%\scrcpy GUI\vcam_frame.shm)
+//   2. Fallback (portable mode): Named Pipe \\.\pipe\ScrcpyGuiCamMF (NV12 "SCNV" + legacy RGBA "SCMF")
 // License: Apache-2.0
 
 #ifndef UNICODE
@@ -26,13 +28,16 @@
 #include <ksmedia.h>
 #include <shlwapi.h>
 #include <wrl/client.h>
+#include <emmintrin.h>
 
 #include <algorithm>
 #include <atomic>
+#include <cstddef>
 #include <cstdint>
 #include <cstring>
 #include <mutex>
 #include <new>
+#include <string>
 #include <vector>
 
 using Microsoft::WRL::ComPtr;
@@ -45,8 +50,18 @@ DEFINE_GUID(CLSID_ScrcpyVirtualCamMF,
 static constexpr wchar_t kClsidStr[] = L"{7D3E4A10-9B2C-4E5F-8A11-5C72C9F00101}";
 static constexpr wchar_t kFriendlyName[] = L"scrcpy Camera";
 static constexpr wchar_t kPipeName[] = L"\\\\.\\pipe\\ScrcpyGuiCamMF";
-static constexpr uint32_t kFrameMagic = 0x464D4353u; // "SCMF"
-static constexpr uint32_t kMaxFrameBytes = 3840u * 2160u * 4u;
+static constexpr uint32_t kFrameMagicRGBA = 0x464D4353u; // "SCMF" (legacy v1 RGBA)
+static constexpr uint32_t kFrameMagicNV12 = 0x564E4353u; // "SCNV" (v2 NV12)
+static constexpr uint32_t kMaxFrameBytesRGBA = 3840u * 2160u * 4u;
+static constexpr uint32_t kMaxFrameBytesNV12 = 3840u * 2160u * 3u / 2u;
+
+// Shared-memory ABI (must match src-tauri/src/vcam/win_mf.rs bit-for-bit).
+static constexpr uint32_t kShmMagic       = kFrameMagicNV12;
+static constexpr uint32_t kShmVersion     = 2u;
+static constexpr uint32_t kShmFmtNV12     = 1u;
+static constexpr size_t   kShmHeaderBytes = 4096u;
+static constexpr size_t   kShmSlotBytes   = 16u * 1024u * 1024u;
+static constexpr size_t   kShmTotalBytes  = kShmHeaderBytes + 2u * kShmSlotBytes;
 
 static HMODULE g_hModule = nullptr;
 static std::atomic<long> g_dllRefCount{0};
@@ -58,11 +73,238 @@ struct PipeFrameHeader {
     uint32_t payloadBytes;
 };
 
-// ── Pipe IPC Client (FrameServer Session 0 -> scrcpy-gui.exe Session 1) ───
+struct ShmSlotMeta {
+    std::atomic<uint64_t> seq;
+    uint32_t width;
+    uint32_t height;
+    uint32_t format;
+    uint32_t payloadBytes;
+    uint32_t colorFlags;
+    uint32_t pad;
+};
+
+struct alignas(64) ShmHeader {
+    uint32_t magic;
+    uint32_t version;
+    uint32_t slotBytes;
+    std::atomic<uint32_t> flags;
+    std::atomic<uint64_t> activeSlot;
+    std::atomic<uint64_t> producerHeartbeat;
+    std::atomic<uint64_t> consumerHeartbeat;
+    uint64_t reserved;
+    uint64_t pad0[2];
+    ShmSlotMeta slots[2];
+};
+
+static_assert(std::atomic<uint64_t>::is_always_lock_free, "atomic<uint64_t> must be lock-free");
+static_assert(std::atomic<uint32_t>::is_always_lock_free, "atomic<uint32_t> must be lock-free");
+static_assert(sizeof(PipeFrameHeader) == 16, "PipeFrameHeader ABI mismatch");
+static_assert(sizeof(ShmSlotMeta) == 32, "ShmSlotMeta ABI mismatch");
+static_assert(sizeof(ShmHeader) == 128, "ShmHeader ABI mismatch");
+static_assert(offsetof(ShmHeader, flags) == 12, "ShmHeader::flags offset mismatch");
+static_assert(offsetof(ShmHeader, activeSlot) == 16, "ShmHeader::activeSlot offset mismatch");
+static_assert(offsetof(ShmHeader, producerHeartbeat) == 24, "ShmHeader::producerHeartbeat offset mismatch");
+static_assert(offsetof(ShmHeader, consumerHeartbeat) == 32, "ShmHeader::consumerHeartbeat offset mismatch");
+static_assert(offsetof(ShmHeader, slots) == 64, "ShmHeader::slots offset mismatch");
+
+static inline size_t Nv12ByteLen(uint32_t w, uint32_t h) {
+    const size_t yBytes = static_cast<size_t>(w) * h;
+    const size_t uvW = (static_cast<size_t>(w) + 1u) & ~1u;
+    const size_t uvH = (static_cast<size_t>(h) + 1u) / 2u;
+    return yBytes + uvW * uvH;
+}
+
+// ── Lock-Free Ping-Pong File-Backed Shared Memory Reader (Session 0) ──────
+
+class ShmFrameReader {
+public:
+    ~ShmFrameReader() { Close(); }
+
+    void Close() {
+        if (m_base) {
+            UnmapViewOfFile(m_base);
+            m_base = nullptr;
+        }
+        if (m_hMap) {
+            CloseHandle(m_hMap);
+            m_hMap = nullptr;
+        }
+        if (m_hFile != INVALID_HANDLE_VALUE) {
+            CloseHandle(m_hFile);
+            m_hFile = INVALID_HANDLE_VALUE;
+        }
+        m_readOnly = false;
+    }
+
+    // Reads the latest tear-free NV12 frame straight from shared memory (zero intermediate copies).
+    template <typename Fn>
+    bool ConsumeFrame(Fn&& fn) {
+        if (!TryEnsureOpen()) {
+            return false;
+        }
+
+        auto* hdr = reinterpret_cast<ShmHeader*>(m_base);
+        if (hdr->magic != kShmMagic || hdr->version != kShmVersion ||
+            hdr->slotBytes != static_cast<uint32_t>(kShmSlotBytes)) {
+            Close();
+            return false;
+        }
+
+        const uint32_t flags = hdr->flags.load(std::memory_order_acquire);
+        const ULONGLONG now = GetTickCount64();
+        const uint64_t prodHb = hdr->producerHeartbeat.load(std::memory_order_acquire);
+        if ((flags & 1u) == 0u) {
+            // Producer stopped cleanly: release file handles so reinstall/cleanup never hits a file lock.
+            Close();
+            return false;
+        }
+        if (prodHb == 0 || (now >= prodHb && now - prodHb > 3000u)) {
+            if (prodHb != 0 && now >= prodHb && now - prodHb > 8000u) {
+                Close();
+            }
+            return false;
+        }
+
+        if (!m_readOnly) {
+            hdr->consumerHeartbeat.store(now, std::memory_order_release);
+        }
+
+        for (int attempt = 0; attempt < 3; ++attempt) {
+            uint64_t idx = hdr->activeSlot.load(std::memory_order_acquire) & 1u;
+            const ShmSlotMeta* slot = &hdr->slots[idx];
+            uint64_t s1 = slot->seq.load(std::memory_order_acquire);
+            if (s1 == 0 || (s1 & 1u) != 0u) {
+                idx = 1u - idx;
+                slot = &hdr->slots[idx];
+                s1 = slot->seq.load(std::memory_order_acquire);
+                if (s1 == 0 || (s1 & 1u) != 0u) {
+                    YieldProcessor();
+                    continue;
+                }
+            }
+
+            const uint32_t w = slot->width;
+            const uint32_t h = slot->height;
+            const uint32_t fmt = slot->format;
+            const uint32_t payload = slot->payloadBytes;
+            const uint32_t colorFlags = slot->colorFlags;
+
+            if (fmt != kShmFmtNV12 || w < 2 || h < 2 || w > 3840 || h > 2160) {
+                return false;
+            }
+            const size_t need = Nv12ByteLen(w, h);
+            if (payload < need || payload > kShmSlotBytes) {
+                return false;
+            }
+
+            const uint8_t* srcPtr = m_base + kShmHeaderBytes + static_cast<size_t>(idx) * kShmSlotBytes;
+            fn(srcPtr, w, h, colorFlags);
+
+            std::atomic_thread_fence(std::memory_order_acquire);
+            const uint64_t s2 = slot->seq.load(std::memory_order_acquire);
+            if (s1 == s2) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+private:
+    static std::wstring BuildShmPath() {
+        wchar_t base[MAX_PATH]{};
+        DWORD len = GetEnvironmentVariableW(L"PROGRAMDATA", base, MAX_PATH);
+        std::wstring dir = (len > 0 && len < MAX_PATH) ? std::wstring(base, len) : std::wstring(L"C:\\ProgramData");
+        return dir + L"\\scrcpy GUI\\vcam_frame.shm";
+    }
+
+    bool TryEnsureOpen() {
+        if (m_base) return true;
+
+        const ULONGLONG now = GetTickCount64();
+        if (now - m_lastOpenTry < 250u) {
+            return false;
+        }
+        m_lastOpenTry = now;
+
+        const std::wstring path = BuildShmPath();
+        bool readOnly = false;
+        HANDLE hFile = CreateFileW(
+            path.c_str(),
+            GENERIC_READ | GENERIC_WRITE,
+            FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+            nullptr,
+            OPEN_EXISTING,
+            FILE_ATTRIBUTE_NORMAL,
+            nullptr);
+        if (hFile == INVALID_HANDLE_VALUE) {
+            // Fallback to read-only if ACLs only grant Read (video still renders cleanly).
+            hFile = CreateFileW(
+                path.c_str(),
+                GENERIC_READ,
+                FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                nullptr,
+                OPEN_EXISTING,
+                FILE_ATTRIBUTE_NORMAL,
+                nullptr);
+            if (hFile == INVALID_HANDLE_VALUE) {
+                return false;
+            }
+            readOnly = true;
+        }
+
+        LARGE_INTEGER fsize{};
+        if (!GetFileSizeEx(hFile, &fsize) || fsize.QuadPart < static_cast<LONGLONG>(kShmTotalBytes)) {
+            CloseHandle(hFile);
+            return false;
+        }
+
+        HANDLE hMap = CreateFileMappingW(
+            hFile,
+            nullptr,
+            readOnly ? PAGE_READONLY : PAGE_READWRITE,
+            0,
+            static_cast<DWORD>(kShmTotalBytes),
+            nullptr);
+        if (!hMap) {
+            CloseHandle(hFile);
+            return false;
+        }
+
+        void* view = MapViewOfFile(
+            hMap,
+            readOnly ? FILE_MAP_READ : FILE_MAP_ALL_ACCESS,
+            0,
+            0,
+            kShmTotalBytes);
+        if (!view) {
+            CloseHandle(hMap);
+            CloseHandle(hFile);
+            return false;
+        }
+
+        m_hFile = hFile;
+        m_hMap = hMap;
+        m_base = static_cast<uint8_t*>(view);
+        m_readOnly = readOnly;
+        return true;
+    }
+
+    HANDLE m_hFile = INVALID_HANDLE_VALUE;
+    HANDLE m_hMap = nullptr;
+    uint8_t* m_base = nullptr;
+    bool m_readOnly = false;
+    ULONGLONG m_lastOpenTry = 0;
+};
+
+// ── Pipe IPC Client Fallback (Portable Mode: Session 0 -> Session 1) ──────
+
+enum class PipeFrameFormat : uint8_t { None, NV12, RGBA };
 
 class PipeFrameClient {
 public:
     ~PipeFrameClient() { Disconnect(); }
+
+    bool IsConnected() const { return m_pipe != INVALID_HANDLE_VALUE; }
 
     void Disconnect() {
         if (m_pipe != INVALID_HANDLE_VALUE) {
@@ -71,12 +313,12 @@ public:
         }
     }
 
-    // Pulls the latest RGBA frame from scrcpy-gui.exe. Returns false if unavailable.
-    bool PullFrame(uint32_t& outW, uint32_t& outH, std::vector<uint8_t>& outRgba) {
+    // Pulls the latest NV12 ("SCNV") or legacy RGBA ("SCMF") frame from scrcpy-gui.exe.
+    PipeFrameFormat PullFrame(uint32_t& outW, uint32_t& outH, std::vector<uint8_t>& outBuf) {
         if (m_pipe == INVALID_HANDLE_VALUE) {
             ULONGLONG now = GetTickCount64();
-            if (now - m_lastConnectTry < 200) {
-                return false;
+            if (now - m_lastConnectTry < 200u) {
+                return PipeFrameFormat::None;
             }
             m_lastConnectTry = now;
             m_pipe = CreateFileW(
@@ -88,7 +330,7 @@ public:
                 FILE_ATTRIBUTE_NORMAL,
                 nullptr);
             if (m_pipe == INVALID_HANDLE_VALUE) {
-                return false;
+                return PipeFrameFormat::None;
             }
         }
 
@@ -96,31 +338,49 @@ public:
         DWORD written = 0;
         if (!WriteFile(m_pipe, &req, 1, &written, nullptr) || written != 1) {
             Disconnect();
-            return false;
+            return PipeFrameFormat::None;
         }
 
         PipeFrameHeader hdr{};
         if (!ReadExact(&hdr, sizeof(hdr))) {
             Disconnect();
-            return false;
-        }
-        if (hdr.magic != kFrameMagic || hdr.payloadBytes == 0 ||
-            hdr.payloadBytes > kMaxFrameBytes || hdr.width == 0 || hdr.height == 0 ||
-            static_cast<uint64_t>(hdr.width) * hdr.height * 4u != hdr.payloadBytes) {
-            if (hdr.magic != kFrameMagic || hdr.payloadBytes > kMaxFrameBytes) {
-                Disconnect();
-            }
-            return false;
+            return PipeFrameFormat::None;
         }
 
-        outRgba.resize(hdr.payloadBytes);
-        if (!ReadExact(outRgba.data(), hdr.payloadBytes)) {
+        PipeFrameFormat fmt = PipeFrameFormat::None;
+        if (hdr.magic == kFrameMagicNV12) {
+            if (hdr.payloadBytes == 0 || hdr.width == 0 || hdr.height == 0) {
+                return PipeFrameFormat::None;
+            }
+            const size_t expected = Nv12ByteLen(hdr.width, hdr.height);
+            if (hdr.payloadBytes > kMaxFrameBytesNV12 || hdr.payloadBytes != expected) {
+                Disconnect();
+                return PipeFrameFormat::None;
+            }
+            fmt = PipeFrameFormat::NV12;
+        } else if (hdr.magic == kFrameMagicRGBA) {
+            if (hdr.payloadBytes == 0 || hdr.width == 0 || hdr.height == 0) {
+                return PipeFrameFormat::None;
+            }
+            if (hdr.payloadBytes > kMaxFrameBytesRGBA ||
+                static_cast<uint64_t>(hdr.width) * hdr.height * 4u != hdr.payloadBytes) {
+                Disconnect();
+                return PipeFrameFormat::None;
+            }
+            fmt = PipeFrameFormat::RGBA;
+        } else {
             Disconnect();
-            return false;
+            return PipeFrameFormat::None;
+        }
+
+        outBuf.resize(hdr.payloadBytes);
+        if (!ReadExact(outBuf.data(), hdr.payloadBytes)) {
+            Disconnect();
+            return PipeFrameFormat::None;
         }
         outW = hdr.width;
         outH = hdr.height;
-        return true;
+        return fmt;
     }
 
 private:
@@ -142,7 +402,7 @@ private:
     ULONGLONG m_lastConnectTry = 0;
 };
 
-// ── Color Conversion & Aspect-Preserving Scaling (RGBA -> NV12 / RGB32) ───
+// ── NV12 / RGB32 Scaling & Color Conversion ───────────────────────────────
 
 static inline uint8_t ClampU8(int v) {
     return static_cast<uint8_t>(v < 0 ? 0 : (v > 255 ? 255 : v));
@@ -175,10 +435,10 @@ static void FitAspectRect(uint32_t dstW, uint32_t dstH, uint32_t srcW, uint32_t 
 static void FillIdleNV12(uint8_t* yPlane, uint8_t* uvPlane, LONG stride, uint32_t w, uint32_t h) {
     // Dark #0b1512 in BT.709 limited-range YUV: Y ≈ 28, U ≈ 126, V ≈ 121
     for (uint32_t y = 0; y < h; ++y) {
-        std::memset(yPlane + static_cast<size_t>(y) * stride, 28, w);
+        std::memset(yPlane + static_cast<ptrdiff_t>(y) * stride, 28, w);
     }
-    for (uint32_t y = 0; y < h / 2; ++y) {
-        uint8_t* row = uvPlane + static_cast<size_t>(y) * stride;
+    for (uint32_t y = 0; y < h / 2u; ++y) {
+        uint8_t* row = uvPlane + static_cast<ptrdiff_t>(y) * stride;
         for (uint32_t x = 0; x < w; x += 2) {
             row[x] = 126;
             row[x + 1] = 121;
@@ -190,8 +450,256 @@ static void FillIdleRGB32(uint8_t* dst, LONG stride, uint32_t w, uint32_t h) {
     // BGRA for #0b1512
     const uint32_t px = 0xFF0B1512u;
     for (uint32_t y = 0; y < h; ++y) {
-        uint32_t* row = reinterpret_cast<uint32_t*>(dst + static_cast<size_t>(y) * stride);
+        uint32_t* row = reinterpret_cast<uint32_t*>(dst + static_cast<ptrdiff_t>(y) * stride);
         std::fill(row, row + w, px);
+    }
+}
+
+// SSE2 2x2 exact box downscale for NV12 (e.g. 4K -> 1080p, 1440p -> 720p).
+static void DownscaleNV12Box2x2SSE2(
+    const uint8_t* srcY, const uint8_t* srcUV, uint32_t srcW, size_t srcUvStride,
+    uint8_t* dstY, uint8_t* dstUV, LONG dstStride, uint32_t dstW, uint32_t dstH) {
+
+    const __m128i evenMask = _mm_set1_epi16(0x00FF);
+    const size_t yStride = static_cast<size_t>(srcW);
+
+    for (uint32_t dy = 0; dy < dstH; ++dy) {
+        const uint8_t* r0 = srcY + static_cast<size_t>(dy * 2u) * yStride;
+        const uint8_t* r1 = r0 + yStride;
+        uint8_t* d = dstY + static_cast<ptrdiff_t>(dy) * dstStride;
+        uint32_t dx = 0;
+        for (; dx + 16u <= dstW; dx += 16u) {
+            const size_t sx = static_cast<size_t>(dx) * 2u;
+            __m128i v0 = _mm_avg_epu8(
+                _mm_loadu_si128(reinterpret_cast<const __m128i*>(r0 + sx)),
+                _mm_loadu_si128(reinterpret_cast<const __m128i*>(r1 + sx)));
+            __m128i v1 = _mm_avg_epu8(
+                _mm_loadu_si128(reinterpret_cast<const __m128i*>(r0 + sx + 16u)),
+                _mm_loadu_si128(reinterpret_cast<const __m128i*>(r1 + sx + 16u)));
+            __m128i evens = _mm_packus_epi16(_mm_and_si128(v0, evenMask), _mm_and_si128(v1, evenMask));
+            __m128i odds  = _mm_packus_epi16(_mm_srli_epi16(v0, 8), _mm_srli_epi16(v1, 8));
+            _mm_storeu_si128(reinterpret_cast<__m128i*>(d + dx), _mm_avg_epu8(evens, odds));
+        }
+        for (; dx < dstW; ++dx) {
+            const size_t sx = static_cast<size_t>(dx) * 2u;
+            d[dx] = static_cast<uint8_t>((r0[sx] + r0[sx + 1] + r1[sx] + r1[sx + 1] + 2) >> 2);
+        }
+    }
+
+    const uint32_t dstCh = dstH / 2u;
+    for (uint32_t dy = 0; dy < dstCh; ++dy) {
+        const uint8_t* r0 = srcUV + static_cast<size_t>(dy * 2u) * srcUvStride;
+        const uint8_t* r1 = r0 + srcUvStride;
+        uint8_t* d = dstUV + static_cast<ptrdiff_t>(dy) * dstStride;
+        uint32_t dx = 0;
+        for (; dx + 16u <= dstW; dx += 16u) {
+            const size_t sx = static_cast<size_t>(dx) * 2u;
+            __m128i v0 = _mm_avg_epu8(
+                _mm_loadu_si128(reinterpret_cast<const __m128i*>(r0 + sx)),
+                _mm_loadu_si128(reinterpret_cast<const __m128i*>(r1 + sx)));
+            __m128i v1 = _mm_avg_epu8(
+                _mm_loadu_si128(reinterpret_cast<const __m128i*>(r0 + sx + 16u)),
+                _mm_loadu_si128(reinterpret_cast<const __m128i*>(r1 + sx + 16u)));
+            // Group even/odd 16-bit (U,V) pairs so _mm_avg_epu8 averages adjacent chroma pairs.
+            __m128i t0 = _mm_shufflehi_epi16(_mm_shufflelo_epi16(v0, _MM_SHUFFLE(3, 1, 2, 0)), _MM_SHUFFLE(3, 1, 2, 0));
+            __m128i t1 = _mm_shufflehi_epi16(_mm_shufflelo_epi16(v1, _MM_SHUFFLE(3, 1, 2, 0)), _MM_SHUFFLE(3, 1, 2, 0));
+            __m128i evens = _mm_castps_si128(_mm_shuffle_ps(_mm_castsi128_ps(t0), _mm_castsi128_ps(t1), _MM_SHUFFLE(2, 0, 2, 0)));
+            __m128i odds  = _mm_castps_si128(_mm_shuffle_ps(_mm_castsi128_ps(t0), _mm_castsi128_ps(t1), _MM_SHUFFLE(3, 1, 3, 1)));
+            _mm_storeu_si128(reinterpret_cast<__m128i*>(d + dx), _mm_avg_epu8(evens, odds));
+        }
+        for (; dx + 1u < dstW; dx += 2u) {
+            const size_t sx = static_cast<size_t>(dx) * 2u;
+            d[dx]     = static_cast<uint8_t>((r0[sx]     + r0[sx + 2] + r1[sx]     + r1[sx + 2] + 2) >> 2);
+            d[dx + 1] = static_cast<uint8_t>((r0[sx + 1] + r0[sx + 3] + r1[sx + 1] + r1[sx + 3] + 2) >> 2);
+        }
+    }
+}
+
+// High-speed NV12 -> NV12 copy/scale with aspect-preserving fit:
+//   1. 1:1 exact match -> single contiguous memcpy (~80 us @ 1080p)
+//   2. 2x2 exact downscale (4K->1080p, 1440p->720p) -> SSE2 box filter (~300 us)
+//   3. General aspect-fit (e.g. 1440p->1080p or vertical 1080x1920) -> fast fixed-point scaler
+static void ScaleNV12ToNV12Fit(
+    const uint8_t* src, uint32_t srcW, uint32_t srcH,
+    uint8_t* yPlane, uint8_t* uvPlane, LONG stride, uint32_t dstW, uint32_t dstH) {
+
+    const size_t srcYBytes = static_cast<size_t>(srcW) * srcH;
+    const size_t srcUvStride = (static_cast<size_t>(srcW) + 1u) & ~1u;
+    const uint8_t* srcY = src;
+    const uint8_t* srcUV = src + srcYBytes;
+
+    // Fast path 1: 1:1 exact resolution match (zero color conversion, zero scaling).
+    if (srcW == dstW && srcH == dstH) {
+        if (stride == static_cast<LONG>(dstW) && srcUvStride == dstW && uvPlane == yPlane + srcYBytes) {
+            std::memcpy(yPlane, src, srcYBytes + static_cast<size_t>(dstH / 2u) * dstW);
+        } else {
+            for (uint32_t y = 0; y < dstH; ++y) {
+                std::memcpy(yPlane + static_cast<ptrdiff_t>(y) * stride, srcY + static_cast<size_t>(y) * srcW, dstW);
+            }
+            const uint32_t ch = dstH / 2u;
+            for (uint32_t y = 0; y < ch; ++y) {
+                std::memcpy(uvPlane + static_cast<ptrdiff_t>(y) * stride, srcUV + static_cast<size_t>(y) * srcUvStride, dstW);
+            }
+        }
+        return;
+    }
+
+    // Fast path 2: exact 2x2 downscale (4K -> 1080p, 1440p -> 720p) with SSE2 box filter.
+    if (srcW == dstW * 2u && srcH == dstH * 2u) {
+        DownscaleNV12Box2x2SSE2(srcY, srcUV, srcW, srcUvStride, yPlane, uvPlane, stride, dstW, dstH);
+        return;
+    }
+
+    uint32_t ox = 0, oy = 0, rw = dstW, rh = dstH;
+    FitAspectRect(dstW, dstH, srcW, srcH, ox, oy, rw, rh);
+
+    if (ox > 0 || oy > 0 || rw < dstW || rh < dstH) {
+        FillIdleNV12(yPlane, uvPlane, stride, dstW, dstH);
+    }
+
+    if (srcW == rw && srcH == rh) {
+        for (uint32_t y = 0; y < rh; ++y) {
+            std::memcpy(yPlane + static_cast<ptrdiff_t>(oy + y) * stride + ox, srcY + static_cast<size_t>(y) * srcW, rw);
+        }
+        const uint32_t ch = rh / 2u;
+        for (uint32_t y = 0; y < ch; ++y) {
+            std::memcpy(uvPlane + static_cast<ptrdiff_t>(oy / 2u + y) * stride + ox, srcUV + static_cast<size_t>(y) * srcUvStride, rw);
+        }
+        return;
+    }
+
+    // General path: fast separable bilinear (SSE2 vertical blend -> L1-hot horizontal pass, zero branches in inner loop).
+    const uint32_t xStep = (rw > 1u) ? static_cast<uint32_t>((static_cast<uint64_t>(srcW - 1u) << 16) / (rw - 1u)) : 0u;
+    const uint32_t yStep = (rh > 1u) ? static_cast<uint32_t>((static_cast<uint64_t>(srcH - 1u) << 16) / (rh - 1u)) : 0u;
+    uint8_t rowBuf[4096];
+    const __m128i zero = _mm_setzero_si128();
+    const __m128i half = _mm_set1_epi16(128);
+
+    uint32_t yAcc = 0;
+    for (uint32_t y = 0; y < rh; ++y) {
+        const uint32_t sy0 = yAcc >> 16;
+        const uint32_t sy1 = (sy0 + 1u < srcH) ? (sy0 + 1u) : (srcH - 1u);
+        const uint32_t fy = (yAcc >> 8) & 0xFFu;
+        const uint8_t* r0 = srcY + static_cast<size_t>(sy0) * srcW;
+        const uint8_t* r1 = srcY + static_cast<size_t>(sy1) * srcW;
+        const uint8_t* srcLine = r0;
+
+        if (fy != 0u && sy0 != sy1 && srcW <= sizeof(rowBuf)) {
+            const __m128i w1 = _mm_set1_epi16(static_cast<short>(fy));
+            const __m128i w0 = _mm_set1_epi16(static_cast<short>(256u - fy));
+            uint32_t sx = 0;
+            for (; sx + 16u <= srcW; sx += 16u) {
+                __m128i a = _mm_loadu_si128(reinterpret_cast<const __m128i*>(r0 + sx));
+                __m128i b = _mm_loadu_si128(reinterpret_cast<const __m128i*>(r1 + sx));
+                __m128i lo = _mm_srli_epi16(_mm_add_epi16(_mm_add_epi16(_mm_mullo_epi16(_mm_unpacklo_epi8(a, zero), w0),
+                                                                        _mm_mullo_epi16(_mm_unpacklo_epi8(b, zero), w1)), half), 8);
+                __m128i hi = _mm_srli_epi16(_mm_add_epi16(_mm_add_epi16(_mm_mullo_epi16(_mm_unpackhi_epi8(a, zero), w0),
+                                                                        _mm_mullo_epi16(_mm_unpackhi_epi8(b, zero), w1)), half), 8);
+                _mm_storeu_si128(reinterpret_cast<__m128i*>(rowBuf + sx), _mm_packus_epi16(lo, hi));
+            }
+            for (; sx < srcW; ++sx) {
+                rowBuf[sx] = static_cast<uint8_t>((r0[sx] * (256u - fy) + r1[sx] * fy + 128u) >> 8);
+            }
+            srcLine = rowBuf;
+        }
+
+        uint8_t* d = yPlane + static_cast<ptrdiff_t>(oy + y) * stride + ox;
+        uint32_t xAcc = 0;
+        const uint32_t rwMain = (rw > 0u) ? (rw - 1u) : 0u;
+        for (uint32_t x = 0; x < rwMain; ++x) {
+            const uint32_t sx = xAcc >> 16;
+            const uint32_t fx = (xAcc >> 8) & 0xFFu;
+            const uint32_t p0 = srcLine[sx];
+            const uint32_t p1 = srcLine[sx + 1u];
+            d[x] = static_cast<uint8_t>((p0 * (256u - fx) + p1 * fx + 128u) >> 8);
+            xAcc += xStep;
+        }
+        if (rw > 0u) {
+            d[rw - 1u] = srcLine[srcW - 1u];
+        }
+        yAcc += yStep;
+    }
+
+    const uint32_t dstCh = rh / 2u;
+    const uint32_t srcCh = std::max<uint32_t>(1u, (srcH + 1u) / 2u);
+    const uint32_t srcCw = std::max<uint32_t>(1u, (srcW + 1u) / 2u);
+    const uint32_t dstCw = rw / 2u;
+    const uint32_t cxStep = static_cast<uint32_t>((static_cast<uint64_t>(srcCw) << 16) / std::max<uint32_t>(1u, dstCw));
+    const uint32_t cyStep = static_cast<uint32_t>((static_cast<uint64_t>(srcCh) << 16) / std::max<uint32_t>(1u, dstCh));
+    const uint32_t maxCx = srcCw - 1u;
+    const uint32_t maxCy = srcCh - 1u;
+
+    uint32_t cyAcc = 0;
+    for (uint32_t y = 0; y < dstCh; ++y) {
+        const uint32_t sy = std::min(cyAcc >> 16, maxCy);
+        const uint8_t* srcRow = srcUV + static_cast<size_t>(sy) * srcUvStride;
+        uint8_t* dstRow = uvPlane + static_cast<ptrdiff_t>(oy / 2u + y) * stride + ox;
+        uint32_t cxAcc = 0;
+        for (uint32_t x = 0; x < dstCw; ++x) {
+            const uint32_t sx = std::min(cxAcc >> 16, maxCx) * 2u;
+            dstRow[x * 2u]     = srcRow[sx];
+            dstRow[x * 2u + 1] = srcRow[sx + 1];
+            cxAcc += cxStep;
+        }
+        cyAcc += cyStep;
+    }
+}
+
+// Converts compact NV12 -> BGRA (MFVideoFormat_RGB32) with aspect-preserving fit (for RGB32 consumers).
+static void ConvertNV12ToRGB32Fit(
+    const uint8_t* src, uint32_t srcW, uint32_t srcH, uint32_t colorFlags,
+    uint8_t* dst, LONG stride, uint32_t dstW, uint32_t dstH) {
+
+    uint32_t ox = 0, oy = 0, rw = dstW, rh = dstH;
+    FitAspectRect(dstW, dstH, srcW, srcH, ox, oy, rw, rh);
+
+    if (ox > 0 || oy > 0 || rw < dstW || rh < dstH) {
+        FillIdleRGB32(dst, stride, dstW, dstH);
+    }
+
+    const size_t srcYBytes = static_cast<size_t>(srcW) * srcH;
+    const size_t srcUvStride = (static_cast<size_t>(srcW) + 1u) & ~1u;
+    const uint8_t* srcY = src;
+    const uint8_t* srcUV = src + srcYBytes;
+    const bool fullRange = (colorFlags & 1u) != 0u;
+    const bool bt709 = (colorFlags & 2u) != 0u;
+
+    // Integer Q8 coefficients (BT.709 vs BT.601, limited vs full range).
+    const int cY  = fullRange ? 256 : 298;
+    const int yOff = fullRange ? 0 : 16;
+    const int cRV = bt709 ? (fullRange ? 403 : 459) : (fullRange ? 359 : 409);
+    const int cGU = bt709 ? (fullRange ?  48 :  55) : (fullRange ?  88 : 100);
+    const int cGV = bt709 ? (fullRange ? 120 : 136) : (fullRange ? 183 : 208);
+    const int cBU = bt709 ? (fullRange ? 475 : 541) : (fullRange ? 454 : 516);
+
+    const uint32_t xStep = static_cast<uint32_t>((static_cast<uint64_t>(srcW) << 16) / rw);
+    const uint32_t yStep = static_cast<uint32_t>((static_cast<uint64_t>(srcH) << 16) / rh);
+    const uint32_t maxSrcX = srcW - 1u;
+    const uint32_t maxSrcY = srcH - 1u;
+
+    uint32_t yAcc = 0;
+    for (uint32_t y = 0; y < rh; ++y) {
+        const uint32_t sy = std::min(yAcc >> 16, maxSrcY);
+        const uint8_t* yRow = srcY + static_cast<size_t>(sy) * srcW;
+        const uint8_t* uvRow = srcUV + static_cast<size_t>(sy >> 1) * srcUvStride;
+        uint8_t* dstRow = dst + static_cast<ptrdiff_t>(oy + y) * stride + static_cast<ptrdiff_t>(ox) * 4;
+
+        uint32_t xAcc = 0;
+        for (uint32_t x = 0; x < rw; ++x) {
+            const uint32_t sx = std::min(xAcc >> 16, maxSrcX);
+            const int yy = std::max(0, static_cast<int>(yRow[sx]) - yOff) * cY + 128;
+            const size_t uvIdx = static_cast<size_t>(sx & ~1u);
+            const int uu = static_cast<int>(uvRow[uvIdx]) - 128;
+            const int vv = static_cast<int>(uvRow[uvIdx + 1]) - 128;
+
+            uint8_t* dp = dstRow + static_cast<size_t>(x) * 4u;
+            dp[0] = ClampU8((yy + cBU * uu) >> 8);
+            dp[1] = ClampU8((yy - cGU * uu - cGV * vv) >> 8);
+            dp[2] = ClampU8((yy + cRV * vv) >> 8);
+            dp[3] = 255;
+            xAcc += xStep;
+        }
+        yAcc += yStep;
     }
 }
 
@@ -206,22 +714,17 @@ static void ConvertRgbaToNV12Fit(
         FillIdleNV12(yPlane, uvPlane, stride, dstW, dstH);
     }
 
-    // Precompute X source lookup for fast nearest/bilinear-free scaling with zero allocs on common widths.
     std::vector<uint32_t> xMap(rw);
     for (uint32_t x = 0; x < rw; ++x) {
         xMap[x] = (srcW == rw) ? x : static_cast<uint32_t>((static_cast<uint64_t>(x) * srcW) / rw);
     }
 
-    // BT.709 RGB -> Limited Range YUV (fast integer coefficients):
-    // Y = (( 47*R + 157*G +  16*B + 128) >> 8) + 16
-    // U = ((-26*R -  87*G + 112*B + 128) >> 8) + 128
-    // V = ((112*R - 102*G -  10*B + 128) >> 8) + 128
     for (uint32_t y = 0; y < rh; ++y) {
         uint32_t sy = (srcH == rh) ? y : static_cast<uint32_t>((static_cast<uint64_t>(y) * srcH) / rh);
         const uint8_t* srcRow = src + static_cast<size_t>(sy) * srcW * 4u;
-        uint8_t* dstY = yPlane + static_cast<size_t>(oy + y) * stride + ox;
+        uint8_t* dstY = yPlane + static_cast<ptrdiff_t>(oy + y) * stride + ox;
         bool writeUV = ((y & 1u) == 0u) && ((oy + y) / 2u < dstH / 2u);
-        uint8_t* dstUV = writeUV ? (uvPlane + static_cast<size_t>((oy + y) / 2u) * stride + ox) : nullptr;
+        uint8_t* dstUV = writeUV ? (uvPlane + static_cast<ptrdiff_t>((oy + y) / 2u) * stride + ox) : nullptr;
 
         for (uint32_t x = 0; x < rw; x += 2) {
             const uint8_t* p0 = srcRow + static_cast<size_t>(xMap[x]) * 4u;
@@ -266,7 +769,7 @@ static void ConvertRgbaToRGB32Fit(
     for (uint32_t y = 0; y < rh; ++y) {
         uint32_t sy = (srcH == rh) ? y : static_cast<uint32_t>((static_cast<uint64_t>(y) * srcH) / rh);
         const uint8_t* srcRow = src + static_cast<size_t>(sy) * srcW * 4u;
-        uint8_t* dstRow = dst + static_cast<size_t>(oy + y) * stride + static_cast<size_t>(ox) * 4u;
+        uint8_t* dstRow = dst + static_cast<ptrdiff_t>(oy + y) * stride + static_cast<ptrdiff_t>(ox) * 4;
         for (uint32_t x = 0; x < rw; ++x) {
             const uint8_t* sp = srcRow + static_cast<size_t>(xMap[x]) * 4u;
             uint8_t* dp = dstRow + static_cast<size_t>(x) * 4u;
@@ -321,6 +824,7 @@ class ScrcpyMediaStream final : public IMFMediaStream2, public IMFGetService, pu
 public:
     ScrcpyMediaStream() { g_dllRefCount++; }
     ~ScrcpyMediaStream() {
+        m_shm.Close();
         m_pipe.Disconnect();
         g_dllRefCount--;
     }
@@ -454,10 +958,6 @@ public:
             }
             m_lastFrameMs = GetTickCount64();
 
-            // Pull latest RGBA frame from scrcpy-gui.exe (or use dark idle frame).
-            uint32_t srcW = 0, srcH = 0;
-            bool hasFrame = m_pipe.PullFrame(srcW, srcH, m_rgbaScratch);
-
             ComPtr<IMFSample> sample;
             HRESULT hr = E_FAIL;
             if (allocEx) {
@@ -482,50 +982,68 @@ public:
             const bool isNV12 = (subtype == MFVideoFormat_NV12);
             const DWORD expectedLen = isNV12 ? (w * h * 3u / 2u) : (w * h * 4u);
 
+            // Writes the newest frame straight into the locked MF destination buffer:
+            //   1) Shared Memory NV12 (zero intermediate copies, zero mutexes)
+            //   2) Named Pipe fallback (portable mode: NV12 "SCNV" or legacy RGBA "SCMF")
+            //   3) Idle frame if scrcpy-gui is not streaming
+            auto writeIntoTarget = [&](uint8_t* dstPtr, uint8_t* uvPlane, LONG pitch) {
+                const bool fromShm = m_shm.ConsumeFrame([&](const uint8_t* nv12, uint32_t srcW, uint32_t srcH, uint32_t colorFlags) {
+                    if (isNV12) {
+                        ScaleNV12ToNV12Fit(nv12, srcW, srcH, dstPtr, uvPlane, pitch, w, h);
+                    } else {
+                        ConvertNV12ToRGB32Fit(nv12, srcW, srcH, colorFlags, dstPtr, pitch, w, h);
+                    }
+                });
+                if (fromShm) {
+                    if (m_pipe.IsConnected()) {
+                        m_pipe.Disconnect();
+                    }
+                    return;
+                }
+
+                uint32_t srcW = 0, srcH = 0;
+                const PipeFrameFormat pipeFmt = m_pipe.PullFrame(srcW, srcH, m_pipeScratch);
+                if (pipeFmt == PipeFrameFormat::NV12) {
+                    if (isNV12) {
+                        ScaleNV12ToNV12Fit(m_pipeScratch.data(), srcW, srcH, dstPtr, uvPlane, pitch, w, h);
+                    } else {
+                        ConvertNV12ToRGB32Fit(m_pipeScratch.data(), srcW, srcH, 2u /* BT.709 limited */, dstPtr, pitch, w, h);
+                    }
+                } else if (pipeFmt == PipeFrameFormat::RGBA) {
+                    if (isNV12) {
+                        ConvertRgbaToNV12Fit(m_pipeScratch.data(), srcW, srcH, dstPtr, uvPlane, pitch, w, h);
+                    } else {
+                        ConvertRgbaToRGB32Fit(m_pipeScratch.data(), srcW, srcH, dstPtr, pitch, w, h);
+                    }
+                } else {
+                    if (isNV12) {
+                        FillIdleNV12(dstPtr, uvPlane, pitch, w, h);
+                    } else {
+                        FillIdleRGB32(dstPtr, pitch, w, h);
+                    }
+                }
+            };
+
             ComPtr<IMF2DBuffer> buf2d;
             if (SUCCEEDED(buf.As(&buf2d))) {
                 BYTE* scan0 = nullptr;
                 LONG pitch = 0;
                 hr = buf2d->Lock2D(&scan0, &pitch);
-                if (SUCCEEDED(hr) && scan0 && pitch > 0) {
-                    if (isNV12) {
-                        uint8_t* uvPlane = scan0 + static_cast<size_t>(pitch) * h;
-                        if (hasFrame) {
-                            ConvertRgbaToNV12Fit(m_rgbaScratch.data(), srcW, srcH, scan0, uvPlane, pitch, w, h);
-                        } else {
-                            FillIdleNV12(scan0, uvPlane, pitch, w, h);
-                        }
-                    } else {
-                        if (hasFrame) {
-                            ConvertRgbaToRGB32Fit(m_rgbaScratch.data(), srcW, srcH, scan0, pitch, w, h);
-                        } else {
-                            FillIdleRGB32(scan0, pitch, w, h);
-                        }
-                    }
+                if (SUCCEEDED(hr) && scan0 && (isNV12 ? pitch > 0 : pitch != 0)) {
+                    uint8_t* uvPlane = isNV12 ? (scan0 + static_cast<ptrdiff_t>(pitch) * h) : nullptr;
+                    writeIntoTarget(scan0, uvPlane, pitch);
                     buf2d->Unlock2D();
-                    buf->SetCurrentLength(isNV12 ? static_cast<DWORD>(pitch * (h * 3 / 2)) : static_cast<DWORD>(pitch * h));
+                    const DWORD absPitch = static_cast<DWORD>(pitch < 0 ? -pitch : pitch);
+                    buf->SetCurrentLength(isNV12 ? (absPitch * (h * 3u / 2u)) : (absPitch * h));
                 }
             } else {
                 BYTE* data = nullptr;
                 DWORD maxLen = 0, curLen = 0;
                 hr = buf->Lock(&data, &maxLen, &curLen);
                 if (SUCCEEDED(hr) && data && maxLen >= expectedLen) {
-                    if (isNV12) {
-                        LONG stride = static_cast<LONG>(w);
-                        uint8_t* uvPlane = data + static_cast<size_t>(w) * h;
-                        if (hasFrame) {
-                            ConvertRgbaToNV12Fit(m_rgbaScratch.data(), srcW, srcH, data, uvPlane, stride, w, h);
-                        } else {
-                            FillIdleNV12(data, uvPlane, stride, w, h);
-                        }
-                    } else {
-                        LONG stride = static_cast<LONG>(w * 4u);
-                        if (hasFrame) {
-                            ConvertRgbaToRGB32Fit(m_rgbaScratch.data(), srcW, srcH, data, stride, w, h);
-                        } else {
-                            FillIdleRGB32(data, stride, w, h);
-                        }
-                    }
+                    const LONG stride = isNV12 ? static_cast<LONG>(w) : static_cast<LONG>(w * 4u);
+                    uint8_t* uvPlane = isNV12 ? (data + static_cast<size_t>(w) * h) : nullptr;
+                    writeIntoTarget(data, uvPlane, stride);
                     buf->Unlock();
                     buf->SetCurrentLength(expectedLen);
                 }
@@ -628,27 +1146,43 @@ public:
     }
 
     HRESULT StopStream() {
-        std::lock_guard<std::mutex> lock(m_mtx);
-        if (m_shutdown || !m_queue) return MF_E_SHUTDOWN;
-        m_state = MF_STREAM_STATE_STOPPED;
-        return m_queue->QueueEventParamVar(MEStreamStopped, GUID_NULL, S_OK, nullptr);
+        HRESULT hr = S_OK;
+        {
+            std::lock_guard<std::mutex> lock(m_mtx);
+            if (m_shutdown || !m_queue) return MF_E_SHUTDOWN;
+            m_state = MF_STREAM_STATE_STOPPED;
+            hr = m_queue->QueueEventParamVar(MEStreamStopped, GUID_NULL, S_OK, nullptr);
+        }
+        {
+            std::lock_guard<std::mutex> pLock(m_sampleMtx);
+            m_shm.Close();
+            m_pipe.Disconnect();
+        }
+        return hr;
     }
 
     void Shutdown() {
-        std::lock_guard<std::mutex> lock(m_mtx);
-        m_shutdown = true;
-        m_state = MF_STREAM_STATE_STOPPED;
-        if (m_queue) {
-            m_queue->Shutdown();
-            m_queue.Reset();
+        {
+            std::lock_guard<std::mutex> lock(m_mtx);
+            m_shutdown = true;
+            m_state = MF_STREAM_STATE_STOPPED;
+            if (m_queue) {
+                m_queue->Shutdown();
+                m_queue.Reset();
+            }
+            if (m_allocator) {
+                m_allocator->UninitializeSampleAllocator();
+                m_allocator.Reset();
+            }
+            m_parent.Reset();
+            m_sd.Reset();
+            m_mediaType.Reset();
         }
-        if (m_allocator) {
-            m_allocator->UninitializeSampleAllocator();
-            m_allocator.Reset();
+        {
+            std::lock_guard<std::mutex> pLock(m_sampleMtx);
+            m_shm.Close();
+            m_pipe.Disconnect();
         }
-        m_parent.Reset();
-        m_sd.Reset();
-        m_mediaType.Reset();
     }
 
 private:
@@ -662,8 +1196,9 @@ private:
     ComPtr<IMFMediaType> m_mediaType;
     ComPtr<IMFMediaEventQueue> m_queue;
     ComPtr<IMFVideoSampleAllocatorEx> m_allocator;
+    ShmFrameReader m_shm;
     PipeFrameClient m_pipe;
-    std::vector<uint8_t> m_rgbaScratch;
+    std::vector<uint8_t> m_pipeScratch;
     ULONGLONG m_lastFrameMs = 0;
 };
 
@@ -703,6 +1238,7 @@ public:
             { MFVideoFormat_NV12,  1280,  720, 30 },
             { MFVideoFormat_NV12,  1920, 1080, 60 },
             { MFVideoFormat_NV12,  1280,  720, 60 },
+            { MFVideoFormat_NV12,  2560, 1440, 30 },
             { MFVideoFormat_NV12,  1080, 1920, 30 },
             { MFVideoFormat_NV12,   720, 1280, 30 },
             { MFVideoFormat_RGB32, 1920, 1080, 30 },

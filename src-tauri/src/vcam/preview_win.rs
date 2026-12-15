@@ -501,6 +501,18 @@ impl PreviewWindow {
         self.shared.closed.load(Ordering::Relaxed)
     }
 
+    /// true si la ventana está abierta y no minimizada (permite omitir conversión NV12→RGBA si está oculta/minimizada).
+    pub fn is_visible_active(&self) -> bool {
+        if self.shared.closed.load(Ordering::Relaxed) {
+            return false;
+        }
+        let hwnd = self.shared.hwnd.load(Ordering::Relaxed);
+        if hwnd == 0 {
+            return false;
+        }
+        unsafe { IsIconic(hwnd as Hwnd) == 0 }
+    }
+
     /// Cambia la callback invocada si el usuario cierra la ventana (útil al
     /// relanzar el stream en vivo sin cerrar la ventana).
     pub fn set_on_close(&self, cb: CloseCb) {

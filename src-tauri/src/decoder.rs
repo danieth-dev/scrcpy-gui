@@ -15,7 +15,10 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, OnceLock};
 
 use libloading::os::windows::{Library, LOAD_WITH_ALTERED_SEARCH_PATH};
-use yuvutils_rs::{yuv420_to_rgba, YuvPlanarImage, YuvRange, YuvStandardMatrix};
+use yuvutils_rs::{
+    rgba_to_yuv_nv12, yuv_nv12_to_rgba, BufferStoreMut, YuvBiPlanarImage, YuvBiPlanarImageMut,
+    YuvConversionMode, YuvRange, YuvStandardMatrix,
+};
 
 const PACKET_FLAG_CONFIG: u64 = 1 << 62;
 const AV_INPUT_BUFFER_PADDING_SIZE: usize = 64;
@@ -25,7 +28,203 @@ const AV_CODEC_ID_H264: c_int = 27;
 const AV_CODEC_ID_HEVC: c_int = 173;
 const AV_PIX_FMT_YUV420P: c_int = 0;
 const AV_PIX_FMT_YUVJ420P: c_int = 12;
+const AV_PIX_FMT_NV12: c_int = 23;
 const AVERROR_EAGAIN: c_int = -11;
+
+/// Metadatos de color de un frame NV12 (rango + matriz).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Nv12Color {
+    pub full_range: bool,
+    pub bt709: bool,
+}
+
+impl Default for Nv12Color {
+    fn default() -> Self {
+        Self { full_range: false, bt709: true }
+    }
+}
+
+impl Nv12Color {
+    pub fn to_yuvutils(self) -> (YuvRange, YuvStandardMatrix) {
+        let range = if self.full_range { YuvRange::Full } else { YuvRange::Limited };
+        let matrix = if self.bt709 { YuvStandardMatrix::Bt709 } else { YuvStandardMatrix::Bt601 };
+        (range, matrix)
+    }
+
+    pub fn flags(self) -> u32 {
+        (if self.full_range { 1 } else { 0 }) | (if self.bt709 { 2 } else { 0 })
+    }
+}
+
+/// Tamaño en bytes de un buffer NV12 compacto (Y: w*h, UV intercalado: w*(h/2)).
+#[inline]
+pub fn nv12_byte_len(w: u32, h: u32) -> usize {
+    let w = w as usize;
+    let h = h as usize;
+    w * h + (w.div_ceil(2) * 2) * h.div_ceil(2)
+}
+
+/// Empaqueta un frame planar `YUV420P` a `NV12` compacto (sin aritmética de color:
+/// copia directa del plano Y + intercalado UV auto-vectorizable SIMD).
+#[allow(clippy::too_many_arguments)]
+pub fn pack_yuv420_to_nv12(
+    w: u32,
+    h: u32,
+    y_plane: &[u8],
+    y_stride: usize,
+    u_plane: &[u8],
+    u_stride: usize,
+    v_plane: &[u8],
+    v_stride: usize,
+    dst: &mut Vec<u8>,
+) {
+    let width = w as usize;
+    let height = h as usize;
+    let cw = width.div_ceil(2);
+    let ch = height.div_ceil(2);
+    let uv_row_bytes = cw * 2;
+    let y_bytes = width * height;
+    let need = y_bytes + uv_row_bytes * ch;
+    if dst.len() != need {
+        dst.resize(need, 128);
+    }
+
+    let (dst_y, dst_uv) = dst.split_at_mut(y_bytes);
+
+    if y_stride == width {
+        dst_y.copy_from_slice(&y_plane[..y_bytes]);
+    } else {
+        for row in 0..height {
+            let src_off = row * y_stride;
+            let dst_off = row * width;
+            dst_y[dst_off..dst_off + width].copy_from_slice(&y_plane[src_off..src_off + width]);
+        }
+    }
+
+    for row in 0..ch {
+        let u_row = &u_plane[row * u_stride..row * u_stride + cw];
+        let v_row = &v_plane[row * v_stride..row * v_stride + cw];
+        let out_row = &mut dst_uv[row * uv_row_bytes..row * uv_row_bytes + uv_row_bytes];
+        let mut x = 0usize;
+        #[cfg(target_arch = "x86_64")]
+        unsafe {
+            use std::arch::x86_64::{
+                __m128i, _mm_loadu_si128, _mm_storeu_si128, _mm_unpackhi_epi8, _mm_unpacklo_epi8,
+            };
+            while x + 16 <= cw {
+                let u = _mm_loadu_si128(u_row.as_ptr().add(x) as *const __m128i);
+                let v = _mm_loadu_si128(v_row.as_ptr().add(x) as *const __m128i);
+                let lo = _mm_unpacklo_epi8(u, v);
+                let hi = _mm_unpackhi_epi8(u, v);
+                let dst_ptr = out_row.as_mut_ptr().add(x * 2);
+                _mm_storeu_si128(dst_ptr as *mut __m128i, lo);
+                _mm_storeu_si128(dst_ptr.add(16) as *mut __m128i, hi);
+                x += 16;
+            }
+        }
+        while x < cw {
+            out_row[x * 2] = u_row[x];
+            out_row[x * 2 + 1] = v_row[x];
+            x += 1;
+        }
+    }
+}
+
+/// Invierte horizontalmente un frame NV12 compacto (plano Y byte a byte, plano UV por pares [U,V]).
+pub fn flip_nv12_horizontal_into(width: usize, height: usize, src: &[u8], dst: &mut Vec<u8>) {
+    let cw = width.div_ceil(2);
+    let ch = height.div_ceil(2);
+    let uv_row = cw * 2;
+    let y_bytes = width * height;
+    let need = y_bytes + uv_row * ch;
+    if width == 0 || height == 0 || src.len() < need {
+        dst.clear();
+        dst.extend_from_slice(src);
+        return;
+    }
+    if dst.len() != need {
+        dst.resize(need, 128);
+    }
+    let (src_y, src_uv) = src[..need].split_at(y_bytes);
+    let (dst_y, dst_uv) = dst.split_at_mut(y_bytes);
+
+    for row in 0..height {
+        let off = row * width;
+        let s = &src_y[off..off + width];
+        let d = &mut dst_y[off..off + width];
+        for (dp, sp) in d.iter_mut().zip(s.iter().rev()) {
+            *dp = *sp;
+        }
+    }
+    for row in 0..ch {
+        let off = row * uv_row;
+        let (src_pairs, _) = src_uv[off..off + uv_row].as_chunks::<2>();
+        let (dst_pairs, _) = dst_uv[off..off + uv_row].as_chunks_mut::<2>();
+        for (dp, sp) in dst_pairs.iter_mut().zip(src_pairs.iter().rev()) {
+            *dp = *sp;
+        }
+    }
+}
+
+/// Convierte NV12 compacto a RGBA8 bajo demanda (usado solo si Unity Capture o la vista previa GDI lo necesitan).
+pub fn nv12_to_rgba_into(
+    w: u32,
+    h: u32,
+    nv12: &[u8],
+    color: Nv12Color,
+    rgba: &mut Vec<u8>,
+) -> Result<(), String> {
+    let y_bytes = (w as usize) * (h as usize);
+    let uv_stride = (w.div_ceil(2) * 2) as usize;
+    let need_nv12 = y_bytes + uv_stride * (h.div_ceil(2) as usize);
+    if nv12.len() < need_nv12 {
+        return Err("Buffer NV12 incompleto".into());
+    }
+    let need_rgba = (w as usize) * (h as usize) * 4;
+    if rgba.len() != need_rgba {
+        rgba.resize(need_rgba, 0);
+    }
+    let (y_plane, uv_plane) = nv12[..need_nv12].split_at(y_bytes);
+    let img = YuvBiPlanarImage {
+        y_plane,
+        y_stride: w,
+        uv_plane,
+        uv_stride: uv_stride as u32,
+        width: w,
+        height: h,
+    };
+    let (range, matrix) = color.to_yuvutils();
+    yuv_nv12_to_rgba(&img, rgba, w * 4, range, matrix, YuvConversionMode::Balanced)
+        .map_err(|e| format!("Conversión NV12→RGBA: {e:?}"))
+}
+
+/// Convierte un frame RGBA8 compacto a NV12 compacto (BT.709 rango limitado, usado para cachear el frame de privacidad).
+pub fn rgba_to_nv12_into(w: u32, h: u32, rgba: &[u8], nv12: &mut Vec<u8>) -> Result<(), String> {
+    let y_bytes = (w as usize) * (h as usize);
+    let uv_stride = (w.div_ceil(2) * 2) as usize;
+    let need = y_bytes + uv_stride * (h.div_ceil(2) as usize);
+    if nv12.len() != need {
+        nv12.resize(need, 128);
+    }
+    let (y_plane, uv_plane) = nv12.split_at_mut(y_bytes);
+    let mut img = YuvBiPlanarImageMut {
+        y_plane: BufferStoreMut::Borrowed(y_plane),
+        y_stride: w,
+        uv_plane: BufferStoreMut::Borrowed(uv_plane),
+        uv_stride: uv_stride as u32,
+        width: w,
+        height: h,
+    };
+    rgba_to_yuv_nv12(
+        &mut img,
+        rgba,
+        w * 4,
+        YuvRange::Limited,
+        YuvStandardMatrix::Bt709,
+        YuvConversionMode::Balanced,
+    )
+    .map_err(|e| format!("Conversión RGBA→NV12: {e:?}"))
+}
 
 // Disposición pública y estable de AVFrame (los primeros campos no cambian
 // entre versiones mayores): data[8], linesize[8], extended_data, width, height,
@@ -163,8 +362,8 @@ pub struct Decoder {
     ctx: Ptr,
     frame: Ptr,
     pkt: Ptr,
-    rgba: Vec<u8>,
-    color: Option<(YuvRange, YuvStandardMatrix)>,
+    nv12: Vec<u8>,
+    color: Option<Nv12Color>,
 }
 
 // El decodificador vive y se usa en un único hilo.
@@ -206,13 +405,17 @@ impl Decoder {
                 (api.free_context)(&mut ctx);
                 return Err("Memoria insuficiente para el decodificador".into());
             }
-            Ok(Self { api, ctx, frame, pkt, rgba: Vec::new(), color: None })
+            Ok(Self { api, ctx, frame, pkt, nv12: Vec::new(), color: None })
         }
     }
 
-    /// Decodifica un paquete y llama a `on_frame(ancho, alto, rgba)` por cada
-    /// frame que salga (normalmente 0 o 1).
-    pub fn decode(&mut self, data: &[u8], mut on_frame: impl FnMut(u32, u32, &[u8])) -> Result<(), String> {
+    /// Decodifica un paquete y llama a `on_frame(ancho, alto, nv12, color)` por cada
+    /// frame que salga (normalmente 0 o 1), sin convertir a RGBA.
+    pub fn decode(
+        &mut self,
+        data: &[u8],
+        mut on_frame: impl FnMut(u32, u32, &[u8], Nv12Color),
+    ) -> Result<(), String> {
         let a = self.api.clone();
         unsafe {
             // FFmpeg exige un buffer propio con relleno a ceros al final.
@@ -238,16 +441,16 @@ impl Decoder {
                 if r < 0 {
                     break; // EAGAIN (necesita más datos) o EOF
                 }
-                let res = self.convert_current();
+                let res = self.pack_current_nv12();
                 (a.frame_unref)(self.frame);
-                let (w, h) = res?;
-                on_frame(w, h, &self.rgba);
+                let (w, h, color) = res?;
+                on_frame(w, h, &self.nv12, color);
             }
         }
         Ok(())
     }
 
-    unsafe fn convert_current(&mut self) -> Result<(u32, u32), String> {
+    unsafe fn pack_current_nv12(&mut self) -> Result<(u32, u32, Nv12Color), String> {
         unsafe {
             let base = self.frame as *const u8;
             let rd_i32 = |off: usize| *(base.add(off) as *const i32);
@@ -258,10 +461,48 @@ impl Decoder {
             if w <= 0 || h <= 0 {
                 return Err("Frame sin dimensiones".into());
             }
+            let (w, h) = (w as u32, h as u32);
+            let color = match self.color {
+                Some(c) => c,
+                None => {
+                    let c = self.color_info(fmt, h);
+                    self.color = Some(c);
+                    c
+                }
+            };
+
+            if fmt == AV_PIX_FMT_NV12 {
+                let ls0 = rd_i32(FRAME_LINESIZE);
+                let ls1 = rd_i32(FRAME_LINESIZE + 4);
+                if ls0 <= 0 || ls1 <= 0 {
+                    return Err("Stride NV12 no soportado".into());
+                }
+                let width = w as usize;
+                let height = h as usize;
+                let ch = height.div_ceil(2);
+                let uv_w = width.div_ceil(2) * 2;
+                let y_bytes = width * height;
+                let need = y_bytes + uv_w * ch;
+                if self.nv12.len() != need {
+                    self.nv12.resize(need, 128);
+                }
+                let src_y = std::slice::from_raw_parts(rd_ptr(0), ls0 as usize * height);
+                let src_uv = std::slice::from_raw_parts(rd_ptr(1), ls1 as usize * ch);
+                let (dst_y, dst_uv) = self.nv12.split_at_mut(y_bytes);
+                for row in 0..height {
+                    dst_y[row * width..(row + 1) * width]
+                        .copy_from_slice(&src_y[row * ls0 as usize..row * ls0 as usize + width]);
+                }
+                for row in 0..ch {
+                    dst_uv[row * uv_w..(row + 1) * uv_w]
+                        .copy_from_slice(&src_uv[row * ls1 as usize..row * ls1 as usize + uv_w]);
+                }
+                return Ok((w, h, color));
+            }
+
             if fmt != AV_PIX_FMT_YUV420P && fmt != AV_PIX_FMT_YUVJ420P {
                 return Err(format!("Formato de píxel no soportado ({fmt})"));
             }
-            let (w, h) = (w as u32, h as u32);
             let ls: [i32; 3] = [rd_i32(FRAME_LINESIZE), rd_i32(FRAME_LINESIZE + 4), rd_i32(FRAME_LINESIZE + 8)];
             if ls.iter().any(|l| *l <= 0) {
                 return Err("Stride no soportado".into());
@@ -271,37 +512,23 @@ impl Decoder {
             let u = std::slice::from_raw_parts(rd_ptr(1), ls[1] as usize * ch);
             let v = std::slice::from_raw_parts(rd_ptr(2), ls[2] as usize * ch);
 
-            let (range, matrix) = match self.color {
-                Some(c) => c,
-                None => {
-                    let c = self.color_info(fmt, h);
-                    self.color = Some(c);
-                    c
-                }
-            };
-
-            let need = (w * h * 4) as usize;
-            if self.rgba.len() != need {
-                self.rgba.resize(need, 0);
-            }
-            let img = YuvPlanarImage {
-                y_plane: y,
-                y_stride: ls[0] as u32,
-                u_plane: u,
-                u_stride: ls[1] as u32,
-                v_plane: v,
-                v_stride: ls[2] as u32,
-                width: w,
-                height: h,
-            };
-            yuv420_to_rgba(&img, &mut self.rgba, w * 4, range, matrix)
-                .map_err(|e| format!("Conversión YUV→RGBA: {e:?}"))?;
-            Ok((w, h))
+            pack_yuv420_to_nv12(
+                w,
+                h,
+                y,
+                ls[0] as usize,
+                u,
+                ls[1] as usize,
+                v,
+                ls[2] as usize,
+                &mut self.nv12,
+            );
+            Ok((w, h, color))
         }
     }
 
     /// Rango y matriz de color que declara el propio flujo de vídeo.
-    fn color_info(&self, fmt: c_int, h: u32) -> (YuvRange, YuvStandardMatrix) {
+    fn color_info(&self, fmt: c_int, h: u32) -> Nv12Color {
         let get = |name: &str| -> Option<i64> {
             let k = CString::new(name).ok()?;
             let mut v = 0i64;
@@ -309,20 +536,14 @@ impl Decoder {
             (r >= 0).then_some(v)
         };
         // AVColorRange: 1 = MPEG (limitado), 2 = JPEG (completo)
-        let range = if fmt == AV_PIX_FMT_YUVJ420P || get("color_range") == Some(2) {
-            YuvRange::Full
-        } else {
-            YuvRange::Limited
-        };
+        let full_range = fmt == AV_PIX_FMT_YUVJ420P || get("color_range") == Some(2);
         // AVColorSpace: 1 BT709, 5/6 BT601, 9/10 BT2020, 2 = sin especificar
-        let matrix = match get("colorspace") {
-            Some(1) => YuvStandardMatrix::Bt709,
-            Some(5) | Some(6) => YuvStandardMatrix::Bt601,
-            Some(9) | Some(10) => YuvStandardMatrix::Bt2020,
-            _ if h >= 720 => YuvStandardMatrix::Bt709,
-            _ => YuvStandardMatrix::Bt601,
+        let bt709 = match get("colorspace") {
+            Some(1) => true,
+            Some(5) | Some(6) => false,
+            _ => h >= 720,
         };
-        (range, matrix)
+        Nv12Color { full_range, bt709 }
     }
 }
 
@@ -337,11 +558,11 @@ impl Drop for Decoder {
 }
 
 /// Lee paquetes del socket del servidor, los decodifica y entrega cada frame
-/// RGBA a `sink`. Termina cuando el socket se cierra o hay un error.
+/// NV12 compacto a `sink`. Termina cuando el socket se cierra o hay un error.
 pub fn run_stream(
     mut sock: impl Read,
     decoder: &mut Decoder,
-    mut sink: impl FnMut(u32, u32, &[u8]),
+    mut sink: impl FnMut(u32, u32, &[u8], Nv12Color),
 ) -> Result<u64, String> {
     let mut header = [0u8; 12];
     let mut payload: Vec<u8> = Vec::new();
@@ -383,9 +604,9 @@ pub fn run_stream(
             merged.extend_from_slice(&payload);
             payload = merged;
         }
-        decoder.decode(&payload, |w, h, rgba| {
+        decoder.decode(&payload, |w, h, nv12, color| {
             frames += 1;
-            sink(w, h, rgba);
+            sink(w, h, nv12, color);
         })?;
     }
 }
@@ -469,9 +690,11 @@ mod tests {
         let mut size = (0, 0);
         let mut center = [0u8; 4];
         let t = std::time::Instant::now();
-        let _ = run_stream(&packets[..], &mut dec, |w, h, rgba| {
+        let mut rgba = Vec::new();
+        let _ = run_stream(&packets[..], &mut dec, |w, h, nv12, color| {
             n += 1;
             size = (w, h);
+            let _ = nv12_to_rgba_into(w, h, nv12, color, &mut rgba);
             let i = ((h / 2 * w + w / 2) * 4) as usize;
             center.copy_from_slice(&rgba[i..i + 4]);
         });
@@ -479,5 +702,108 @@ mod tests {
         assert!(n > 10);
         assert_eq!(size, (1920, 1080));
         assert_eq!(center[3], 255);
+    }
+
+    #[test]
+    fn packs_yuv420_to_nv12_and_flips_cleanly() {
+        // 4x2 YUV420P: Y = [1,2,3,4 / 5,6,7,8], U = [10,20], V = [30,40]
+        let y = [1u8, 2, 3, 4, 5, 6, 7, 8];
+        let u = [10u8, 20];
+        let v = [30u8, 40];
+        let mut nv12 = Vec::new();
+        pack_yuv420_to_nv12(4, 2, &y, 4, &u, 2, &v, 2, &mut nv12);
+        assert_eq!(nv12, vec![1, 2, 3, 4, 5, 6, 7, 8, 10, 30, 20, 40]);
+
+        let mut flipped = Vec::new();
+        flip_nv12_horizontal_into(4, 2, &nv12, &mut flipped);
+        assert_eq!(flipped, vec![4, 3, 2, 1, 8, 7, 6, 5, 20, 40, 10, 30]);
+
+        let mut rgba = Vec::new();
+        nv12_to_rgba_into(4, 2, &nv12, Nv12Color::default(), &mut rgba).unwrap();
+        assert_eq!(rgba.len(), 4 * 2 * 4);
+        assert_eq!(rgba[3], 255);
+
+        let mut roundtrip = Vec::new();
+        rgba_to_nv12_into(4, 2, &rgba, &mut roundtrip).unwrap();
+        assert_eq!(roundtrip.len(), nv12_byte_len(4, 2));
+
+        // 36x4 ejercita el bucle SSE2 de 16 muestras UV + cola escalar de 2 muestras.
+        let y36: Vec<u8> = (0..(36 * 4)).map(|i| (i & 0xFF) as u8).collect();
+        let u36: Vec<u8> = (0..(18 * 2)).map(|i| (100 + i) as u8).collect();
+        let v36: Vec<u8> = (0..(18 * 2)).map(|i| (200 + i) as u8).collect();
+        let mut nv36 = Vec::new();
+        pack_yuv420_to_nv12(36, 4, &y36, 36, &u36, 18, &v36, 18, &mut nv36);
+        assert_eq!(&nv36[..36 * 4], &y36[..]);
+        let uv36 = &nv36[36 * 4..];
+        for i in 0..(18 * 2) {
+            assert_eq!(uv36[i * 2], u36[i]);
+            assert_eq!(uv36[i * 2 + 1], v36[i]);
+        }
+    }
+
+    #[test]
+    fn bench_nv12_vs_legacy_rgba_pipeline() {
+        use std::time::Instant;
+        use yuvutils_rs::{yuv420_to_rgba, YuvPlanarImage};
+
+        for (w, h, iters) in [(1920u32, 1080u32, 40usize), (3840u32, 2160u32, 15usize)] {
+            let y_len = (w * h) as usize;
+            let c_len = ((w / 2) * (h / 2)) as usize;
+            let y = vec![120u8; y_len];
+            let u = vec![110u8; c_len];
+            let v = vec![140u8; c_len];
+            let img = YuvPlanarImage {
+                y_plane: &y,
+                y_stride: w,
+                u_plane: &u,
+                u_stride: w / 2,
+                v_plane: &v,
+                v_stride: w / 2,
+                width: w,
+                height: h,
+            };
+            let mut rgba = vec![0u8; y_len * 4];
+            let mut rgba_flip = vec![0u8; y_len * 4];
+            let mut nv12 = Vec::new();
+            let mut nv12_flip = Vec::new();
+
+            // Warmup
+            yuv420_to_rgba(&img, &mut rgba, w * 4, YuvRange::Limited, YuvStandardMatrix::Bt709).unwrap();
+            pack_yuv420_to_nv12(w, h, &y, w as usize, &u, (w / 2) as usize, &v, (w / 2) as usize, &mut nv12);
+
+            let t0 = Instant::now();
+            for _ in 0..iters {
+                yuv420_to_rgba(&img, &mut rgba, w * 4, YuvRange::Limited, YuvStandardMatrix::Bt709).unwrap();
+            }
+            let legacy_conv_us = t0.elapsed().as_secs_f64() * 1e6 / iters as f64;
+
+            let t1 = Instant::now();
+            for _ in 0..iters {
+                pack_yuv420_to_nv12(w, h, &y, w as usize, &u, (w / 2) as usize, &v, (w / 2) as usize, &mut nv12);
+            }
+            let nv12_pack_us = t1.elapsed().as_secs_f64() * 1e6 / iters as f64;
+
+            let t2 = Instant::now();
+            for _ in 0..iters {
+                crate::vcam::win::flip_rgba_horizontal_into(w as usize, h as usize, &rgba, &mut rgba_flip);
+            }
+            let legacy_flip_us = t2.elapsed().as_secs_f64() * 1e6 / iters as f64;
+
+            let t3 = Instant::now();
+            for _ in 0..iters {
+                flip_nv12_horizontal_into(w as usize, h as usize, &nv12, &mut nv12_flip);
+            }
+            let nv12_flip_us = t3.elapsed().as_secs_f64() * 1e6 / iters as f64;
+
+            assert_eq!(nv12.len(), nv12_byte_len(w, h));
+            assert_eq!(nv12_flip.len(), nv12.len());
+            eprintln!(
+                "[BENCH {w}x{h}] legacy_yuv_to_rgba={legacy_conv_us:.1}us vs nv12_pack={nv12_pack_us:.1}us ({:.1}x) | legacy_flip_rgba={legacy_flip_us:.1}us vs flip_nv12={nv12_flip_us:.1}us ({:.1}x) | frame_bytes: {} -> {} (-62.5%)",
+                legacy_conv_us / nv12_pack_us.max(0.1),
+                legacy_flip_us / nv12_flip_us.max(0.1),
+                rgba.len(),
+                nv12.len()
+            );
+        }
     }
 }

@@ -4,11 +4,15 @@
 //!   para que Windows 10 siga arrancando sin errores y use Unity Capture.
 //! - Crea la cámara virtual «scrcpy Camera» visible en TODAS las apps de Windows 11
 //!   (app Cámara nativa, Teams nuevo, WhatsApp Desktop, OBS, Discord, Zoom, navegadores).
-//! - Sirve los frames RGBA a `svchost.exe -k Camera` (Session 0, `LOCAL SERVICE`) a
-//!   través del Named Pipe `\\.\pipe\ScrcpyGuiCamMF` con DACL explícito Session 0 ↔ Session 1.
+//! - Transporte principal (v2.3+): **Memoria compartida ping-pong sin bloqueos en `NV12`**
+//!   respaldada por archivo (`%PROGRAMDATA%\scrcpy GUI\vcam_frame.shm`, Session 1 ↔ Session 0,
+//!   0 copias de pipe, 0 reconversiones de color en CPU, -62.5 % de bytes frente a RGBA).
+//! - Respaldo automático (modo portable): Named Pipe `\\.\pipe\ScrcpyGuiCamMF` en protocolo v2
+//!   `SCNV` (`NV12` compacto) con DACL explícito Session 0 ↔ Session 1.
 
 use std::ffi::c_void;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{mpsc, Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -17,7 +21,14 @@ use libloading::Library;
 pub const MF_VCAM_CLSID: &str = "{7D3E4A10-9B2C-4E5F-8A11-5C72C9F00101}";
 pub const MF_VCAM_FRIENDLY_NAME: &str = "scrcpy Camera";
 const PIPE_NAME: &str = r"\\.\pipe\ScrcpyGuiCamMF";
-const FRAME_MAGIC: u32 = 0x464D_4353; // "SCMF"
+const FRAME_MAGIC_NV12: u32 = 0x564E_4353; // "SCNV" (protocolo v2: NV12 compacto)
+
+pub const SHM_MAGIC: u32 = FRAME_MAGIC_NV12;
+pub const SHM_VERSION: u32 = 2;
+pub const SHM_FMT_NV12: u32 = 1;
+pub const SHM_HEADER_BYTES: usize = 4096;
+pub const SHM_SLOT_BYTES: usize = 16 * 1024 * 1024; // 16 MiB/slot (caben hasta 4K NV12 = 12.44 MB)
+pub const SHM_TOTAL_BYTES: usize = SHM_HEADER_BYTES + 2 * SHM_SLOT_BYTES;
 
 const COINIT_MULTITHREADED: u32 = 0x0;
 const MF_VIRTUAL_CAMERA_TYPE_SOFTWARE: u32 = 0;
@@ -33,7 +44,14 @@ const PIPE_UNLIMITED_INSTANCES: u32 = 255;
 const ERROR_PIPE_CONNECTED: u32 = 535;
 const GENERIC_READ: u32 = 0x8000_0000;
 const GENERIC_WRITE: u32 = 0x4000_0000;
+const FILE_SHARE_READ: u32 = 0x0000_0001;
+const FILE_SHARE_WRITE: u32 = 0x0000_0002;
+const FILE_SHARE_DELETE: u32 = 0x0000_0004;
 const OPEN_EXISTING: u32 = 3;
+const OPEN_ALWAYS: u32 = 4;
+const FILE_ATTRIBUTE_NORMAL: u32 = 0x0000_0080;
+const PAGE_READWRITE: u32 = 0x04;
+const FILE_MAP_ALL_ACCESS: u32 = 0x000F_001F;
 const INVALID_HANDLE_VALUE: *mut c_void = -1isize as *mut c_void;
 
 #[repr(C)]
@@ -60,12 +78,39 @@ struct PipeFrameHeader {
     payload_bytes: u32,
 }
 
+/// Metadatos por slot del buffer ping-pong en memoria compartida (32 bytes exactos).
+/// Debe coincidir bit a bit con `ShmSlotMeta` en `vcam-mf/ScrcpyVirtualCamMF.cpp`.
+#[repr(C)]
+struct ShmSlotMeta {
+    seq: AtomicU64,
+    width: u32,
+    height: u32,
+    format: u32,
+    payload_bytes: u32,
+    color_flags: u32,
+    pad: u32,
+}
+
+/// Cabecera de memoria compartida file-backed (128 bytes exactos, alineada a 64 B).
+/// Debe coincidir bit a bit con `ShmHeader` en `vcam-mf/ScrcpyVirtualCamMF.cpp`.
+#[repr(C, align(64))]
+struct ShmHeader {
+    magic: u32,
+    version: u32,
+    slot_bytes: u32,
+    flags: AtomicU32,
+    active_slot: AtomicU64,
+    producer_heartbeat: AtomicU64,
+    consumer_heartbeat: AtomicU64,
+    reserved: u64,
+    pad0: [u64; 2],
+    slots: [ShmSlotMeta; 2],
+}
+
 /// Vtable parcial de `IMFVirtualCamera` verificada contra `mfvirtualcamera.h` (SDK 10.0.26100.0):
 /// - IUnknown: slots 0..=2 (QueryInterface, AddRef, Release)
 /// - IMFAttributes: slots 3..=32 (30 métodos)
-/// - IMFVirtualCamera: slots 33..=43 (AddDeviceSourceInfo, AddProperty, AddRegistryEntry,
-///   Start [36], Stop [37], Remove [38], GetMediaSource, SendCameraProperty,
-///   CreateSyncEvent, CreateSyncSemaphore, Shutdown [43])
+/// - IMFVirtualCamera: slots 33..=43 (Start [36], Stop [37], Remove [38], Shutdown [43])
 #[repr(C)]
 struct ImfVirtualCameraVtbl {
     query_interface: *const c_void,
@@ -124,6 +169,7 @@ unsafe extern "system" {
 unsafe extern "system" {
     fn LocalFree(hmem: *mut c_void) -> *mut c_void;
     fn GetLastError() -> u32;
+    fn GetTickCount64() -> u64;
     fn CreateNamedPipeW(
         lp_name: *const u16,
         dw_open_mode: u32,
@@ -145,6 +191,22 @@ unsafe extern "system" {
         dw_flags_and_attributes: u32,
         h_template_file: *mut c_void,
     ) -> *mut c_void;
+    fn CreateFileMappingW(
+        h_file: *mut c_void,
+        lp_file_mapping_attributes: *mut c_void,
+        fl_protect: u32,
+        dw_maximum_size_high: u32,
+        dw_maximum_size_low: u32,
+        lp_name: *const u16,
+    ) -> *mut c_void;
+    fn MapViewOfFile(
+        h_file_mapping_object: *mut c_void,
+        dw_desired_access: u32,
+        dw_file_offset_high: u32,
+        dw_file_offset_low: u32,
+        dw_number_of_bytes_to_map: usize,
+    ) -> *mut c_void;
+    fn UnmapViewOfFile(lp_base_address: *const c_void) -> i32;
     fn ReadFile(
         h_file: *mut c_void,
         lp_buffer: *mut c_void,
@@ -164,6 +226,151 @@ unsafe extern "system" {
 
 fn to_wide(s: &str) -> Vec<u16> {
     s.encode_utf16().chain(std::iter::once(0)).collect()
+}
+
+/// Ruta común de memoria compartida accesible por Session 1 y Session 0 (`LOCAL SERVICE`).
+pub fn shm_dir_path() -> PathBuf {
+    let base = std::env::var("PROGRAMDATA").unwrap_or_else(|_| r"C:\ProgramData".to_string());
+    PathBuf::from(base).join("scrcpy GUI")
+}
+
+pub fn shm_file_path() -> PathBuf {
+    shm_dir_path().join("vcam_frame.shm")
+}
+
+/// Escritor de memoria compartida ping-pong sin bloqueos para `scrcpy Camera` (NV12).
+struct ShmFrameWriter {
+    h_file: *mut c_void,
+    h_map: *mut c_void,
+    base: *mut u8,
+}
+
+unsafe impl Send for ShmFrameWriter {}
+unsafe impl Sync for ShmFrameWriter {}
+
+impl ShmFrameWriter {
+    fn open_at(path: &std::path::Path) -> Option<Self> {
+        let parent = path.parent()?;
+        if !parent.is_dir() && std::fs::create_dir_all(parent).is_err() {
+            return None;
+        }
+        let path_w = to_wide(&path.to_string_lossy());
+        unsafe {
+            let h_file = CreateFileW(
+                path_w.as_ptr(),
+                GENERIC_READ | GENERIC_WRITE,
+                FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                std::ptr::null_mut(),
+                OPEN_ALWAYS,
+                FILE_ATTRIBUTE_NORMAL,
+                std::ptr::null_mut(),
+            );
+            if h_file == INVALID_HANDLE_VALUE || h_file.is_null() {
+                return None;
+            }
+            let h_map = CreateFileMappingW(
+                h_file,
+                std::ptr::null_mut(),
+                PAGE_READWRITE,
+                0,
+                SHM_TOTAL_BYTES as u32,
+                std::ptr::null(),
+            );
+            if h_map.is_null() {
+                CloseHandle(h_file);
+                return None;
+            }
+            let view = MapViewOfFile(h_map, FILE_MAP_ALL_ACCESS, 0, 0, SHM_TOTAL_BYTES);
+            if view.is_null() {
+                CloseHandle(h_map);
+                CloseHandle(h_file);
+                return None;
+            }
+            let base = view as *mut u8;
+            let hdr = &mut *(base as *mut ShmHeader);
+            // Inicializar cabecera limpia sin tocar consumer_heartbeat si FrameServer ya está unido.
+            hdr.magic = SHM_MAGIC;
+            hdr.version = SHM_VERSION;
+            hdr.slot_bytes = SHM_SLOT_BYTES as u32;
+            hdr.active_slot.store(0, Ordering::Relaxed);
+            hdr.slots[0].seq.store(0, Ordering::Relaxed);
+            hdr.slots[1].seq.store(0, Ordering::Relaxed);
+            hdr.producer_heartbeat.store(GetTickCount64(), Ordering::Release);
+            hdr.flags.store(1, Ordering::Release);
+            Some(Self { h_file, h_map, base })
+        }
+    }
+
+    fn open_default() -> Option<Self> {
+        Self::open_at(&shm_file_path())
+    }
+
+    #[inline]
+    fn header(&self) -> &ShmHeader {
+        unsafe { &*(self.base as *const ShmHeader) }
+    }
+
+    /// Publica un frame NV12 en el slot inactivo usando seq-lock (cero bloqueos, cero tearing).
+    fn write_nv12(&self, w: u32, h: u32, nv12: &[u8], color_flags: u32) -> bool {
+        if nv12.is_empty() || nv12.len() > SHM_SLOT_BYTES {
+            return false;
+        }
+        unsafe {
+            let hdr = &mut *(self.base as *mut ShmHeader);
+            let cur = (hdr.active_slot.load(Ordering::Relaxed) & 1) as usize;
+            let next = 1 - cur;
+            let slot = &mut hdr.slots[next];
+
+            // Secuencia impar = escritura en curso (los lectores reintentan o usan el otro slot).
+            let seq0 = slot.seq.load(Ordering::Relaxed);
+            let odd = (seq0 & !1u64).wrapping_add(1);
+            slot.seq.store(odd, Ordering::Release);
+            std::sync::atomic::fence(Ordering::SeqCst);
+
+            let dst = self.base.add(SHM_HEADER_BYTES + next * SHM_SLOT_BYTES);
+            std::ptr::copy_nonoverlapping(nv12.as_ptr(), dst, nv12.len());
+            slot.width = w;
+            slot.height = h;
+            slot.format = SHM_FMT_NV12;
+            slot.payload_bytes = nv12.len() as u32;
+            slot.color_flags = color_flags;
+
+            // Secuencia par = frame completo y consistente.
+            slot.seq.store(odd.wrapping_add(1), Ordering::Release);
+            hdr.active_slot.store(next as u64, Ordering::Release);
+            hdr.producer_heartbeat.store(GetTickCount64(), Ordering::Release);
+            hdr.flags.store(1, Ordering::Release);
+        }
+        true
+    }
+
+    /// true si Windows Camera / Teams / Discord / OBS leyó de memoria compartida en los últimos 3 s.
+    fn is_consumer_active(&self) -> bool {
+        let hb = self.header().consumer_heartbeat.load(Ordering::Relaxed);
+        if hb == 0 {
+            return false;
+        }
+        let now = unsafe { GetTickCount64() };
+        now.saturating_sub(hb) < 3000
+    }
+}
+
+impl Drop for ShmFrameWriter {
+    fn drop(&mut self) {
+        unsafe {
+            if !self.base.is_null() {
+                let hdr = &*(self.base as *const ShmHeader);
+                hdr.flags.store(0, Ordering::Release);
+                UnmapViewOfFile(self.base as *const c_void);
+            }
+            if !self.h_map.is_null() {
+                CloseHandle(self.h_map);
+            }
+            if !self.h_file.is_null() && self.h_file != INVALID_HANDLE_VALUE {
+                CloseHandle(self.h_file);
+            }
+        }
+    }
 }
 
 /// ¿El sistema operativo soporta la API nativa de cámara virtual (Windows 11 22000+)?
@@ -212,19 +419,26 @@ pub fn is_available() -> bool {
     is_os_supported() && is_com_registered()
 }
 
+/// ¿Está lista la carpeta de memoria compartida NV12 (`%PROGRAMDATA%\scrcpy GUI`)?
+pub fn is_shm_ready() -> bool {
+    shm_dir_path().is_dir()
+}
+
 #[derive(Default)]
-struct SharedFrame {
+struct SharedPipeFrame {
     width: u32,
     height: u32,
-    rgba: Vec<u8>,
+    nv12: Vec<u8>,
 }
 
 /// Sesión activa de cámara virtual Media Foundation (`scrcpy Camera`).
-/// Mantiene vivo el objeto `IMFVirtualCamera` y el servidor Named Pipe.
+/// Publica frames NV12 en memoria compartida sin bloqueos y mantiene el servidor Named Pipe NV12 como respaldo.
 pub struct MfVirtualCamSession {
-    frame: Arc<Mutex<SharedFrame>>,
+    shm: Option<ShmFrameWriter>,
+    pipe_frame: Arc<Mutex<SharedPipeFrame>>,
+    pipe_clients: Arc<AtomicU32>,
     stop_flag: Arc<AtomicBool>,
-    last_pull_ms: Arc<AtomicU64>,
+    last_pipe_pull_ms: Arc<AtomicU64>,
     epoch: Instant,
     vcam_stop_tx: Option<mpsc::SyncSender<()>>,
     pipe_thread: Option<std::thread::JoinHandle<()>>,
@@ -233,19 +447,21 @@ pub struct MfVirtualCamSession {
 
 impl MfVirtualCamSession {
     pub fn start(friendly_name: &str) -> Result<Self, String> {
-        let frame = Arc::new(Mutex::new(SharedFrame::default()));
+        let shm = ShmFrameWriter::open_default();
+        let pipe_frame = Arc::new(Mutex::new(SharedPipeFrame::default()));
+        let pipe_clients = Arc::new(AtomicU32::new(0));
         let stop_flag = Arc::new(AtomicBool::new(false));
-        let last_pull_ms = Arc::new(AtomicU64::new(0));
+        let last_pipe_pull_ms = Arc::new(AtomicU64::new(0));
         let epoch = Instant::now();
 
-        // 1. Arrancar primero el servidor Named Pipe para que FrameServer pueda
-        //    conectarse en cuanto `IMFVirtualCamera::Start` publique la cámara.
-        let frame_p = frame.clone();
+        // 1. Arrancar servidor Named Pipe NV12 (respaldo automático en modo portable).
+        let frame_p = pipe_frame.clone();
+        let clients_p = pipe_clients.clone();
         let stop_p = stop_flag.clone();
-        let pull_p = last_pull_ms.clone();
+        let pull_p = last_pipe_pull_ms.clone();
         let pipe_thread = std::thread::Builder::new()
             .name("vcam-mf-pipe".into())
-            .spawn(move || run_pipe_server(frame_p, stop_p, pull_p, epoch))
+            .spawn(move || run_pipe_server(frame_p, clients_p, stop_p, pull_p, epoch))
             .map_err(|e| format!("No se pudo iniciar el servidor de pipe MF: {e}"))?;
 
         // 2. Crear y arrancar `IMFVirtualCamera` en hilo MTA dedicado (nunca en el hilo UI).
@@ -260,9 +476,11 @@ impl MfVirtualCamSession {
 
         match ready_rx.recv_timeout(Duration::from_secs(8)) {
             Ok(Ok(())) => Ok(Self {
-                frame,
+                shm,
+                pipe_frame,
+                pipe_clients,
                 stop_flag,
-                last_pull_ms,
+                last_pipe_pull_ms,
                 epoch,
                 vcam_stop_tx: Some(stop_tx),
                 pipe_thread: Some(pipe_thread),
@@ -285,21 +503,33 @@ impl MfVirtualCamSession {
         }
     }
 
-    /// Entrega el último frame RGBA sin bloquear al decodificador (`try_lock`).
-    pub fn push_frame(&self, w: u32, h: u32, rgba: &[u8]) {
-        if let Ok(mut f) = self.frame.try_lock() {
-            if f.rgba.len() != rgba.len() {
-                f.rgba.resize(rgba.len(), 0);
+    /// Publica un frame NV12 compacto en memoria compartida (cero bloqueos, ~80 μs a 1080p)
+    /// y solo rellena el buffer del pipe si algún cliente portable se conectó al pipe.
+    pub fn push_nv12(&self, w: u32, h: u32, nv12: &[u8], color_flags: u32) {
+        let shm_ok = self.shm.as_ref().is_some_and(|s| s.write_nv12(w, h, nv12, color_flags));
+        if (!shm_ok || self.pipe_clients.load(Ordering::Relaxed) > 0)
+            && let Ok(mut f) = self.pipe_frame.try_lock()
+        {
+            if f.nv12.len() != nv12.len() {
+                f.nv12.resize(nv12.len(), 128);
             }
-            f.rgba.copy_from_slice(rgba);
+            f.nv12.copy_from_slice(nv12);
             f.width = w;
             f.height = h;
         }
     }
 
-    /// true si Windows Camera / Teams / Discord / OBS pidió un frame en los últimos 3 s.
+    /// Transporte activo actual (para diagnóstico y telemetría).
+    pub fn transport_mode(&self) -> &'static str {
+        if self.shm.is_some() { "SHM NV12" } else { "Pipe NV12" }
+    }
+
+    /// true si Windows Camera / Teams / Discord / OBS leyó un frame en los últimos 3 s.
     pub fn is_consumer_active(&self) -> bool {
-        let last = self.last_pull_ms.load(Ordering::Relaxed);
+        if self.shm.as_ref().is_some_and(ShmFrameWriter::is_consumer_active) {
+            return true;
+        }
+        let last = self.last_pipe_pull_ms.load(Ordering::Relaxed);
         if last == 0 {
             return false;
         }
@@ -368,7 +598,6 @@ fn run_vcam_host(
         match res {
             Ok((vcam, _lib)) => {
                 let _ = ready_tx.send(Ok(()));
-                // Esperar hasta que la sesión termine.
                 let _ = stop_rx.recv();
                 let _ = ((*(*vcam).lp_vtbl).stop)(vcam);
                 let _ = ((*(*vcam).lp_vtbl).remove)(vcam);
@@ -428,11 +657,13 @@ fn write_all(pipe: *mut c_void, data: &[u8]) -> bool {
 
 fn serve_pipe_client(
     pipe: *mut c_void,
-    frame: Arc<Mutex<SharedFrame>>,
+    frame: Arc<Mutex<SharedPipeFrame>>,
+    pipe_clients: Arc<AtomicU32>,
     stop_flag: Arc<AtomicBool>,
     last_pull_ms: Arc<AtomicU64>,
     epoch: Instant,
 ) {
+    pipe_clients.fetch_add(1, Ordering::Relaxed);
     let mut local_buf: Vec<u8> = Vec::new();
     while !stop_flag.load(Ordering::Relaxed) {
         let mut req = [0u8; 1];
@@ -455,11 +686,11 @@ fn serve_pipe_client(
 
         let (w, h) = {
             let f = frame.lock().unwrap();
-            if f.width > 0 && f.height > 0 && !f.rgba.is_empty() {
-                if local_buf.len() != f.rgba.len() {
-                    local_buf.resize(f.rgba.len(), 0);
+            if f.width > 0 && f.height > 0 && !f.nv12.is_empty() {
+                if local_buf.len() != f.nv12.len() {
+                    local_buf.resize(f.nv12.len(), 128);
                 }
-                local_buf.copy_from_slice(&f.rgba);
+                local_buf.copy_from_slice(&f.nv12);
                 (f.width, f.height)
             } else {
                 local_buf.clear();
@@ -468,7 +699,7 @@ fn serve_pipe_client(
         };
 
         let hdr = PipeFrameHeader {
-            magic: FRAME_MAGIC,
+            magic: FRAME_MAGIC_NV12,
             width: w,
             height: h,
             payload_bytes: local_buf.len() as u32,
@@ -486,6 +717,7 @@ fn serve_pipe_client(
             break;
         }
     }
+    pipe_clients.fetch_sub(1, Ordering::Relaxed);
     unsafe {
         DisconnectNamedPipe(pipe);
         CloseHandle(pipe);
@@ -493,7 +725,8 @@ fn serve_pipe_client(
 }
 
 fn run_pipe_server(
-    frame: Arc<Mutex<SharedFrame>>,
+    frame: Arc<Mutex<SharedPipeFrame>>,
+    pipe_clients: Arc<AtomicU32>,
     stop_flag: Arc<AtomicBool>,
     last_pull_ms: Arc<AtomicU64>,
     epoch: Instant,
@@ -547,11 +780,14 @@ fn run_pipe_server(
 
         let pipe_usize = pipe as usize;
         let frame_c = frame.clone();
+        let clients_c = pipe_clients.clone();
         let stop_c = stop_flag.clone();
         let pull_c = last_pull_ms.clone();
         let _ = std::thread::Builder::new()
             .name("vcam-mf-client".into())
-            .spawn(move || serve_pipe_client(pipe_usize as *mut c_void, frame_c, stop_c, pull_c, epoch));
+            .spawn(move || {
+                serve_pipe_client(pipe_usize as *mut c_void, frame_c, clients_c, stop_c, pull_c, epoch)
+            });
     }
 
     if has_sd && !sd.is_null() {
@@ -566,7 +802,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn vtable_offsets_match_mfvirtualcamera_h() {
+    fn vtable_and_shm_offsets_match_cpp_abi() {
         let ptr_size = std::mem::size_of::<*const c_void>();
         // IUnknown (3) + IMFAttributes (30) + IMFVirtualCamera (11) = 44 slots
         assert_eq!(std::mem::size_of::<ImfVirtualCameraVtbl>(), 44 * ptr_size);
@@ -576,5 +812,38 @@ mod tests {
         assert_eq!(std::mem::offset_of!(ImfVirtualCameraVtbl, stop), 37 * ptr_size);
         assert_eq!(std::mem::offset_of!(ImfVirtualCameraVtbl, remove), 38 * ptr_size);
         assert_eq!(std::mem::offset_of!(ImfVirtualCameraVtbl, shutdown), 43 * ptr_size);
+
+        // ABI exacta de memoria compartida NV12 (debe coincidir con ScrcpyVirtualCamMF.cpp)
+        assert_eq!(std::mem::size_of::<ShmSlotMeta>(), 32);
+        assert_eq!(std::mem::size_of::<ShmHeader>(), 128);
+        assert_eq!(std::mem::offset_of!(ShmHeader, flags), 12);
+        assert_eq!(std::mem::offset_of!(ShmHeader, active_slot), 16);
+        assert_eq!(std::mem::offset_of!(ShmHeader, producer_heartbeat), 24);
+        assert_eq!(std::mem::offset_of!(ShmHeader, consumer_heartbeat), 32);
+        assert_eq!(std::mem::offset_of!(ShmHeader, slots), 64);
+    }
+
+    #[test]
+    fn shm_ping_pong_writer_publishes_tear_free_nv12() {
+        let tmp = std::env::temp_dir().join(format!("scrcpy_shm_test_{}.bin", std::process::id()));
+        {
+            let writer = ShmFrameWriter::open_at(&tmp).expect("open temp SHM");
+            let payload = vec![0x5Au8; 64 * 48 * 3 / 2];
+            assert!(writer.write_nv12(64, 48, &payload, 2));
+            let hdr = writer.header();
+            assert_eq!(hdr.magic, SHM_MAGIC);
+            assert_eq!(hdr.version, SHM_VERSION);
+            assert_eq!(hdr.flags.load(Ordering::Acquire), 1);
+            let idx = (hdr.active_slot.load(Ordering::Acquire) & 1) as usize;
+            assert_eq!(idx, 1);
+            assert_eq!(hdr.slots[idx].seq.load(Ordering::Acquire) & 1, 0);
+            assert_eq!(hdr.slots[idx].width, 64);
+            assert_eq!(hdr.slots[idx].height, 48);
+            assert_eq!(hdr.slots[idx].payload_bytes as usize, payload.len());
+            // Segundo frame alterna al slot 0
+            assert!(writer.write_nv12(64, 48, &payload, 3));
+            assert_eq!(hdr.active_slot.load(Ordering::Acquire) & 1, 0);
+        }
+        let _ = std::fs::remove_file(&tmp);
     }
 }

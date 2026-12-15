@@ -193,6 +193,17 @@ impl UnityCaptureSender {
         }
     }
 
+    /// Comprueba (0 ns) si alguna app DirectShow señaló `UnityCapture_Want`, sin necesitar RGBA todavía.
+    pub fn poll_want_event(&mut self) -> bool {
+        unsafe {
+            if !self.h_want_event.is_null() && WaitForSingleObject(self.h_want_event, 0) == WAIT_OBJECT_0 {
+                self.last_consumer_want = Some(Instant::now());
+                return true;
+            }
+        }
+        false
+    }
+
     /// Envía un frame RGBA8 compacto (stride = width). Devuelve false si se descartó.
     pub fn send_frame(&mut self, width: i32, height: i32, frame_bytes: &[u8]) -> bool {
         if frame_bytes.len() > self.max_payload_size {
@@ -234,6 +245,7 @@ impl UnityCaptureSender {
 }
 
 /// Invierte horizontalmente un frame RGBA8 compacto (fila por fila) sin realocar.
+#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) fn flip_rgba_horizontal_into(width: usize, height: usize, src: &[u8], dst: &mut Vec<u8>) {
     let row_bytes = width * 4;
     if row_bytes == 0 || src.len() < row_bytes * height {
@@ -702,6 +714,17 @@ impl VcamManager {
             supports_live_controls: true,
             mf_active: f & TRAY_MF != 0,
         }
+    }
+
+    /// Devuelve el transporte activo de Windows 11 Media Foundation (`"SHM NV12"` o `"Pipe NV12"`) si hay sesión MF activa.
+    pub async fn active_mf_transport(&self) -> Option<&'static str> {
+        self.state
+            .lock()
+            .await
+            .session
+            .as_ref()
+            .and_then(|s| s.mf_vcam.as_ref())
+            .map(|mf| mf.transport_mode())
     }
 
     fn menu_state_for(sess: &ActiveVcamSession) -> PreviewMenuState {
@@ -1458,7 +1481,8 @@ impl VcamManager {
         let mf_sup = mf_vcam;
         let tray_flags_w = self.tray_flags.clone();
         tokio::spawn(async move {
-            // Hilo dedicado: socket -> decodificar -> RGBA (+ espejo/pausa en vivo) -> Unity + vista previa.
+            // Hilo dedicado: socket -> decodificar -> NV12 nativo (+ espejo/pausa en NV12)
+            // -> Memoria compartida Win11 MF (0 conversión RGBA) + RGBA perezoso solo si Unity/Preview lo piden.
             let app_t = app.clone();
             let serial_t = serial.clone();
             let got_frame = Arc::new(AtomicBool::new(false));
@@ -1467,36 +1491,80 @@ impl VcamManager {
                 let mut sent = 0u64;
                 let mut decoded = 0u64;
                 let mut window_start = Instant::now();
-                let mut mirror_buf: Vec<u8> = Vec::new();
-                let mut privacy_cache: (u32, u32, Vec<u8>) = (0, 0, Vec::new());
+                let worker_started = Instant::now();
+                let mut mirror_nv12: Vec<u8> = Vec::new();
+                let mut rgba_scratch: Vec<u8> = Vec::new();
+                // Caché del frame de privacidad en NV12 y RGBA (0 asignaciones mientras está pausada).
+                let mut privacy_cache: (u32, u32, Vec<u8>, Vec<u8>) = (0, 0, Vec::new(), Vec::new());
                 let mut prev_consumer = false;
-                let res = decoder::run_stream(sock, &mut dec, |w, h, rgba| {
+                let res = decoder::run_stream(sock, &mut dec, |w, h, nv12, color| {
                     got_frame_w.store(true, Ordering::Relaxed);
                     if let Ok(mut dims) = last_dims.try_lock() {
                         *dims = (w, h);
                     }
-                    let frame: &[u8] = if live_paused.load(Ordering::Relaxed) {
+                    let is_paused = live_paused.load(Ordering::Relaxed);
+                    let (frame_nv12, effective_color): (&[u8], decoder::Nv12Color) = if is_paused {
                         if privacy_cache.0 != w || privacy_cache.1 != h {
-                            privacy_cache = (w, h, make_privacy_frame(w, h));
+                            let p_rgba = make_privacy_frame(w, h);
+                            let mut p_nv12 = Vec::new();
+                            let _ = decoder::rgba_to_nv12_into(w, h, &p_rgba, &mut p_nv12);
+                            privacy_cache = (w, h, p_nv12, p_rgba);
                         }
-                        &privacy_cache.2
+                        (&privacy_cache.2, decoder::Nv12Color { full_range: false, bt709: true })
                     } else if live_mirror.load(Ordering::Relaxed) {
-                        flip_rgba_horizontal_into(w as usize, h as usize, rgba, &mut mirror_buf);
-                        &mirror_buf
+                        decoder::flip_nv12_horizontal_into(w as usize, h as usize, nv12, &mut mirror_nv12);
+                        (&mirror_nv12, color)
                     } else {
-                        rgba
+                        (nv12, color)
                     };
 
+                    // 1. Cámara virtual nativa Windows 11 («scrcpy Camera»): directo en NV12 por SHM (0 conversión CPU).
                     let mut ok_any = false;
                     if let Some(ref mf) = mf_w {
-                        mf.push_frame(w, h, frame);
+                        mf.push_nv12(w, h, frame_nv12, effective_color.flags());
                         ok_any = true;
                     }
-                    if let Some(ref mut s) = sender
-                        && s.send_frame(w as i32, h as i32, frame)
-                    {
-                        ok_any = true;
+
+                    // 2. Comprobar bajo demanda si Unity DirectShow o la vista previa abierta necesitan RGBA.
+                    let need_unity = if let Some(ref mut s) = sender {
+                        let wanted_now = s.poll_want_event();
+                        mf_w.is_none()
+                            || wanted_now
+                            || s.is_consumer_active()
+                            || worker_started.elapsed() < Duration::from_secs(2)
+                    } else {
+                        false
+                    };
+                    let need_preview = preview_w
+                        .try_lock()
+                        .ok()
+                        .and_then(|g| g.as_ref().map(|pv| pv.is_visible_active()))
+                        .unwrap_or(false);
+
+                    if need_unity || need_preview {
+                        let rgba_slice: Option<&[u8]> = if is_paused && !privacy_cache.3.is_empty() {
+                            Some(&privacy_cache.3)
+                        } else if decoder::nv12_to_rgba_into(w, h, frame_nv12, effective_color, &mut rgba_scratch).is_ok() {
+                            Some(&rgba_scratch)
+                        } else {
+                            None
+                        };
+                        if let Some(rgba) = rgba_slice {
+                            if need_unity
+                                && let Some(ref mut s) = sender
+                                && s.send_frame(w as i32, h as i32, rgba)
+                            {
+                                ok_any = true;
+                            }
+                            if need_preview
+                                && let Ok(guard) = preview_w.try_lock()
+                                && let Some(ref pv) = *guard
+                            {
+                                pv.submit_rgba(w, h, rgba);
+                            }
+                        }
                     }
+
                     if ok_any {
                         sent += 1;
                     }
@@ -1520,11 +1588,6 @@ impl VcamManager {
                         );
                     }
 
-                    if let Ok(guard) = preview_w.try_lock()
-                        && let Some(ref pv) = *guard
-                    {
-                        pv.submit_rgba(w, h, frame);
-                    }
                     decoded += 1;
                     let elapsed = window_start.elapsed();
                     if elapsed >= Duration::from_secs(2) {
@@ -1840,14 +1903,17 @@ fn should_retry_vcam_compatible(err: &str) -> bool {
         || low.contains("mediacodec")
 }
 
-/// Script de PowerShell que registra en silencio el servidor COM de Windows 11
-/// (`ScrcpyVirtualCamMF64.dll`) y los filtros DirectShow de 64 y 32 bits.
+/// Script de PowerShell que crea la carpeta de memoria compartida NV12 con ACL
+/// independiente de idioma (SIDs LOCAL SERVICE y Authenticated Users) y registra
+/// el servidor COM Win11 (`ScrcpyVirtualCamMF64.dll`) y DirectShow de 64/32 bits.
 fn driver_register_script(vendor: &std::path::Path) -> String {
     let quote = |p: &std::path::Path| format!("'{}'", p.to_string_lossy().replace('\'', "''"));
     let dll_mf = vendor.join("ScrcpyVirtualCamMF64.dll");
     let dll64 = vendor.join("UnityCaptureFilter64.dll");
     let dll32 = vendor.join("UnityCaptureFilter32.dll");
-    let mut parts: Vec<String> = Vec::new();
+    let mut parts: Vec<String> = vec![
+        r#"$shmDir = Join-Path $env:ProgramData 'scrcpy GUI'; New-Item -ItemType Directory -Force -Path $shmDir | Out-Null; & "$env:windir\System32\icacls.exe" $shmDir /grant '*S-1-5-19:(OI)(CI)M' /grant '*S-1-5-11:(OI)(CI)M' /T /Q | Out-Null"#.to_string(),
+    ];
     if dll_mf.is_file() {
         parts.push(format!(r#"& "$env:windir\System32\regsvr32.exe" /s {}"#, quote(&dll_mf)));
     }

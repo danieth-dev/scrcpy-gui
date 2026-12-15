@@ -151,22 +151,41 @@ pub async fn run_diagnostics(vcam: State<'_, VcamManager>) -> Result<serde_json:
     {
         let mf_ready = crate::vcam::win_mf::is_available();
         let mf_os = crate::vcam::win_mf::is_os_supported();
+        let transport = vcam.active_mf_transport().await.unwrap_or_else(|| {
+            if crate::vcam::win_mf::is_shm_ready() {
+                "SHM NV12"
+            } else {
+                "Pipe NV12"
+            }
+        });
         let (status, detail, hint) = if mf_ready {
-            ("ok", "scrcpy Camera (Windows 11 Media Foundation) + Unity Video Capture", None)
+            (
+                "ok",
+                format!("scrcpy Camera (Win11 MF · {transport}) + Unity Video Capture"),
+                None,
+            )
         } else if vcam_st.is_driver_installed && vcam_st.is_driver32_installed {
             if mf_os {
                 (
                     "warn",
-                    "Unity Video Capture activo (falta registrar scrcpy Camera Win11)",
+                    "Unity Video Capture activo (falta registrar scrcpy Camera Win11)".to_string(),
                     Some("Pulsa «Reparar driver» en Ajustes › Cámara virtual para activar «scrcpy Camera» en la app Cámara de Windows 11 y Teams."),
                 )
             } else {
-                ("ok", "Unity Video Capture (64 y 32 bits)", None)
+                ("ok", "Unity Video Capture (64 y 32 bits)".to_string(), None)
             }
         } else if vcam_st.is_driver_installed {
-            ("warn", "Solo 64 bits instalado", Some("Pulsa «Instalar driver» en Ajustes para apps de 32 bits."))
+            (
+                "warn",
+                "Solo 64 bits instalado".to_string(),
+                Some("Pulsa «Instalar driver» en Ajustes para apps de 32 bits."),
+            )
         } else {
-            ("warn", "Driver no registrado", Some("Pulsa «Instalar driver» en Ajustes › Cámara virtual."))
+            (
+                "warn",
+                "Driver no registrado".to_string(),
+                Some("Pulsa «Instalar driver» en Ajustes › Cámara virtual."),
+            )
         };
         summary.push(format!("Webcam: {status} ({detail})"));
         checks.push(serde_json::json!({
