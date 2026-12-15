@@ -104,6 +104,7 @@
     vcamSetWindowVisible: (visible)         => invoke('vcam_set_window_visible', { visible }),
     vcamSetAlwaysOnTop:   (alwaysOnTop)     => invoke('vcam_set_always_on_top', { alwaysOnTop }),
     vcamSetMirror:        (mirror)          => invoke('vcam_set_mirror', { mirror }),
+    vcamSetScreenOff:     (screenOff)       => invoke('vcam_set_screen_off', { screenOff }),
     vcamInstallDriver:    ()                => invoke('vcam_install_driver'),
     deviceProfile:        (serial, options, target) => invoke('device_profile', { serial, options, target }),
     applySettings:        (settings)        => invoke('apply_settings', { settings }),

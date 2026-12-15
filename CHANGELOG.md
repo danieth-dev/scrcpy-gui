@@ -4,6 +4,20 @@ Todos los cambios notables de **scrcpy GUI** se documentan aquí.
 Formato basado en [Keep a Changelog](https://keepachangelog.com/es-ES/1.1.0/).
 Versionado: [SemVer](https://semver.org/lang/es/).
 
+## [2.5.1] — 2026-12-15
+
+### Corregido y mejorado — Pantalla apagada sin cortar la webcam + Reconexión Wi-Fi automática fiable
+- **Apagado real del panel físico del teléfono en modo Webcam (Windows y Linux, 0 ms):**
+  - Nuevo canal compañero de control (`DisplayPowerController`, aislado en `/data/local/tmp/scrcpy-ctl.jar`) que envía `TYPE_SET_DISPLAY_POWER` (`SurfaceControl.setDisplayPowerMode(POWER_MODE_OFF)`) manteniendo Android **despierto y desbloqueado** (`keep_active=true` en `scrcpy 4.0+`) mientras la cámara `Camera2` sigue transmitiendo sin cortes y el panel OLED/LCD queda completamente apagado (ahorro real de energía).
+  - **Botón rápido en 1 clic («Apagar pant.» / «Pantalla off»)** en la barra de controles de la webcam, atajo **`S`** y menú contextual en `scrcpy Cámara`, opción en la **bandeja del sistema** y sincronización en vivo con *Ajustes › Apagar la pantalla del teléfono* (sin reiniciar el vídeo).
+  - Restauración garantizada del panel al detener la webcam o si se corta la conexión (mediante `CleanUp` del servidor en Android).
+- **Reconexión Wi-Fi automática sin volver a pausar Depuración inalámbrica ni reescanear QR:**
+  - `mdns.rs`: prioridad a los puertos frescos de `adb mdns services` / `avahi-browse` sobre la caché local de `mdns-sd`, purga inmediata de endpoints caídos, consultas multicast PTR activas (`reprobe_connect`) para detectar teléfonos recién desbloqueados aunque el router descarte anuncios espontáneos, y recuerdo en memoria del último endpoint de teléfonos ya conectados a este PC (por si Android mantiene el puerto TLS abierto sin reanunciar mDNS).
+  - Reducción drástica de los tiempos de reintento (`8 s → 3 s` entre escaneos; `60 s → 8 s` de enfriamiento para teléfonos conocidos, manteniendo `45 s` para desconocidos).
+  - `profile.rs` (`wait_for_device_resolving`) + `vcam` + `scrcpy`: soporte real para reconexión de seriales `_adb-tls-connect._tcp` y rotación automática de puerto (`ip:nuevo_puerto`) en `adb reconnect offline` + mDNS, ventana ampliada a 6 intentos (~90 s) y sincronización de `oldSerial` en la interfaz.
+  - `adb.rs`: ejecuta `adb reconnect offline` siempre que haya Wi-Fi offline y desconecta entradas IP obsoletas antes del autodescubrimiento.
+  - Activada por defecto la preferencia *Reconectar automáticamente por Wi-Fi* (con migración limpia) y corregido el evento `vcam:reconnecting` en Linux.
+
 ## [2.5.0] — 2026-12-14
 
 ### Añadido — Evolución Fase 3: Cámara virtual nativa PipeWire en Linux (cero `sudo`, Secure Boot compatible)

@@ -12,6 +12,7 @@ pub struct VcamTraySnapshot {
     pub running: bool,
     pub show_window: bool,
     pub paused: bool,
+    pub screen_off: bool,
     pub consumer_active: bool,
     pub supports_live_controls: bool,
     pub mf_active: bool,
@@ -25,6 +26,9 @@ pub struct VcamStatus {
     pub show_window: bool,
     /// true si la webcam está en pausa (enviando imagen de privacidad sin desconectar).
     pub paused: bool,
+    /// true si la pantalla física del teléfono está apagada por software (ahorro de energía).
+    #[serde(rename = "screenOff")]
+    pub screen_off: bool,
     /// true si la ventana `scrcpy Cámara` está fijada siempre encima.
     #[serde(rename = "alwaysOnTop")]
     pub always_on_top: bool,
@@ -192,6 +196,8 @@ pub(crate) fn make_privacy_frame(width: u32, height: u32) -> Vec<u8> {
     }
     buf
 }
+
+pub(crate) mod display_power;
 
 #[cfg(target_os = "windows")]
 pub(crate) mod preview_d3d11;

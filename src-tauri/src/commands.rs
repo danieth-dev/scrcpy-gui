@@ -619,12 +619,14 @@ pub async fn vcam_start(
     match vcam.start(serial.clone(), req, app.clone()).await {
         Ok(profile) => {
             let started_at = vcam.active_started_at().await;
+            let screen_off = vcam.is_screen_off().await;
             monitor.ensure(serial, level, app).await;
             Ok(serde_json::json!({
                 "ok": true,
                 "profile": profile,
                 "startedAt": started_at,
-                "showWindow": show_window
+                "showWindow": show_window,
+                "screenOff": screen_off
             }))
         }
         Err(e) => Ok(serde_json::json!({ "ok": false, "error": e })),
@@ -727,6 +729,18 @@ pub async fn vcam_set_mirror(
 }
 
 #[tauri::command]
+pub async fn vcam_set_screen_off(
+    vcam: State<'_, VcamManager>,
+    app: AppHandle,
+    screen_off: bool,
+) -> Result<serde_json::Value, String> {
+    match vcam.set_screen_off(screen_off, &app).await {
+        Ok(v) => Ok(serde_json::json!({ "ok": true, "screenOff": v })),
+        Err(e) => Ok(serde_json::json!({ "ok": false, "error": e })),
+    }
+}
+
+#[tauri::command]
 pub async fn vcam_install_driver() -> Result<serde_json::Value, String> {
     match VcamManager::trigger_driver_install() {
         Ok(_) => Ok(serde_json::json!({ "ok": true })),
@@ -742,6 +756,8 @@ pub struct LiveSettings {
     pub options: ScrcpyOptions,
     #[serde(rename = "deviceProtection")]
     pub device_protection: Option<bool>,
+    #[serde(rename = "autoReconnectWifi", default)]
+    pub auto_reconnect_wifi: Option<bool>,
 }
 
 /// Aplica los ajustes a las sesiones abiertas. Sólo relanza las que cambian
@@ -761,6 +777,9 @@ pub async fn apply_settings(
 
     if let Some(p) = settings.device_protection {
         monitor.set_protection(p);
+    }
+    if let Some(auto_wifi) = settings.auto_reconnect_wifi {
+        crate::mdns::set_auto_reconnect_enabled(auto_wifi);
     }
     let new = &settings.options;
     let mut window = Vec::new();
@@ -810,6 +829,13 @@ pub async fn apply_settings(
         req.throttle = if level > 0 { Some(level) } else { None };
         let current = vcam.session_profile(&serial).await;
         let target = profile::resolve_for(&serial, &req, Target::Vcam).await;
+        let mut vcam_instant_changed = false;
+        if let Some(want_off) = req.screen_off
+            && vcam.is_screen_off().await != want_off
+            && vcam.set_screen_off(want_off, &app).await.is_ok()
+        {
+            vcam_instant_changed = true;
+        }
         let only_mirror_changed = cfg!(target_os = "windows")
             && current
                 .as_ref()
@@ -826,7 +852,7 @@ pub async fn apply_settings(
                 Err(e) => serde_json::json!({ "serial": serial, "restarted": false, "error": e }),
             };
         } else {
-            vcam_res = serde_json::json!({ "serial": serial, "restarted": false, "profile": current });
+            vcam_res = serde_json::json!({ "serial": serial, "restarted": vcam_instant_changed, "instant": vcam_instant_changed, "profile": current });
         }
     }
 

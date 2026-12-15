@@ -44,6 +44,7 @@
     <symbol id="i-keyboard" viewBox="0 0 24 24"><rect x="2.5" y="6" width="19" height="12" rx="2"/><path d="M6 10h.01M10 10h.01M14 10h.01M18 10h.01M7 14h10"/></symbol>
     <symbol id="i-screenshot" viewBox="0 0 24 24"><path d="M4 8V5a1 1 0 0 1 1-1h3M16 4h3a1 1 0 0 1 1 1v3M20 16v3a1 1 0 0 1-1 1h-3M8 20H5a1 1 0 0 1-1-1v-3"/><circle cx="12" cy="12" r="3"/></symbol>
     <symbol id="i-diag" viewBox="0 0 24 24"><path d="M22 12h-4l-3 7-4-14-3 7H2"/></symbol>
+    <symbol id="i-screen-off" viewBox="0 0 24 24"><path d="M12 3a6 6 0 0 0 9 9 9 9 0 1 1-9-9Z"/></symbol>
 
   </svg>
 
@@ -347,7 +348,7 @@
               </div>
               <div class="row">
                 <span class="lbl">Apagar la pantalla del teléfono
-                  <small class="row-hint">Solo en «Pantalla» (Android ≤ 14). En Android 15+ se mantiene activa porque el sistema corta el vídeo al apagarla.</small>
+                  <small class="row-hint">En Webcam apaga el panel OLED/LCD para ahorrar energía sin bloquearlo ni cortar la cámara (evita el botón físico). En «Pantalla» aplica en Android ≤ 14.</small>
                 </span>
                 <label class="switch">
                   <input type="checkbox" id="screenOff" aria-label="Apagar pantalla">
@@ -386,10 +387,10 @@
               </div>
               <div class="row">
                 <span class="lbl" data-i18n="autoReconnectWifiLbl">Reconectar automáticamente por Wi-Fi
-                  <small class="row-hint" data-i18n="autoReconnectWifiHint">Conecta solo teléfonos ya vinculados al detectarlos en tu red (Android 11+).</small>
+                  <small class="row-hint" data-i18n="autoReconnectWifiHint">Reconecta teléfonos ya vinculados al desbloquearlos o volver al Wi-Fi (Android 11+).</small>
                 </span>
                 <label class="switch">
-                  <input type="checkbox" id="autoReconnectWifi" aria-label="Reconectar automáticamente por Wi-Fi">
+                  <input type="checkbox" id="autoReconnectWifi" checked aria-label="Reconectar automáticamente por Wi-Fi">
                   <i></i>
                 </label>
               </div>
@@ -431,7 +432,7 @@
 
         <footer class="about-bar">
           <div class="about-info">
-            <b>scrcpy GUI <span class="mono">v<span id="aboutVersion">2.5.0</span></span></b>
+            <b>scrcpy GUI <span class="mono">v<span id="aboutVersion">2.5.1</span></span></b>
             <span class="legal">Basado en scrcpy de Genymobile (Apache-2.0) y Unity Capture (MIT) · Ver THIRD_PARTY_LICENSES.md.</span>
           </div>
           <div class="about-actions">

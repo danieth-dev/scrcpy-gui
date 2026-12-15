@@ -29,11 +29,12 @@ use tokio::sync::{watch, Mutex, Notify};
 use crate::decoder;
 use crate::health::HealthMonitor;
 use crate::profile::{
-    self, no_window, run_adb, scrcpy_version, wait_for_device, ProfileRequest, ResolvedProfile,
-    Target, DEVICE_SERVER_PATH,
+    self, no_window, run_adb, scrcpy_version, wait_for_device_resolving, ProfileRequest,
+    ResolvedProfile, Target, DEVICE_SERVER_PATH,
 };
 use crate::tools::{find_adb, find_scrcpy, sanitize_host_cmd, sanitize_host_std_cmd};
 
+use super::display_power::{self, DisplayPowerController};
 use super::linux_pw::{self, PipeWireCamSession};
 use super::{
     build_v4l2_scrcpy_args, make_privacy_frame, pick_preferred_loopback, VcamStatus,
@@ -155,7 +156,9 @@ struct ActiveVcamSession {
     stop: Arc<Notify>,
     quiet: Arc<AtomicBool>,
     done: watch::Receiver<bool>,
+    display_ctl: Option<Arc<DisplayPowerController>>,
     live_paused: Arc<AtomicBool>,
+    live_screen_off: Arc<AtomicBool>,
     live_mirror: Arc<AtomicBool>,
     consumer_active: Arc<AtomicBool>,
 }
@@ -174,6 +177,7 @@ const TRAY_WINDOW: u8 = 1 << 1;
 const TRAY_PAUSED: u8 = 1 << 2;
 const TRAY_CONSUMER: u8 = 1 << 3;
 const TRAY_PIPEWIRE: u8 = 1 << 4;
+const TRAY_SCREEN_OFF: u8 = 1 << 5;
 
 #[derive(Clone, Default)]
 pub struct VcamManager {
@@ -379,10 +383,10 @@ async fn reconnect_loop(
             return;
         }
         let _ = app.emit(
-            "device:reconnecting",
+            "vcam:reconnecting",
             serde_json::json!({ "serial": serial, "kind": "vcam", "attempt": attempt, "of": MAX_ATTEMPTS }),
         );
-        if wait_for_device(&adb, &serial, Duration::from_secs(6)).await {
+        if let Some(active_serial) = wait_for_device_resolving(&adb, &serial, Duration::from_secs(6)).await {
             if cancel.load(Ordering::SeqCst) {
                 cancelled(&app, &mut keep_pw);
                 return;
@@ -392,10 +396,13 @@ async fn reconnect_loop(
                 cancelled(&app, &mut keep_pw);
                 return;
             }
-            let level = app.state::<HealthMonitor>().level(&serial);
+            let level = app.state::<HealthMonitor>().level(&active_serial);
             let mut req = request.clone();
             req.throttle = if level > 0 { Some(level) } else { None };
-            match mgr.start_inner(serial.clone(), req, app.clone(), None, keep_pw.clone()).await {
+            match mgr
+                .start_inner(active_serial.clone(), req, app.clone(), None, keep_pw.clone(), None)
+                .await
+            {
                 Ok(p) => {
                     let mut st = mgr.state.lock().await;
                     if st.reconnecting.as_ref().is_some_and(|c| Arc::ptr_eq(c, &cancel)) {
@@ -403,9 +410,19 @@ async fn reconnect_loop(
                     }
                     mgr.sync_active(&st);
                     drop(st);
-                    let _ = app.emit("vcam:reconnected", serde_json::json!({ "serial": serial, "profile": p }));
-                    let _ = app.emit("device:reconnected", serde_json::json!({ "serial": serial, "kind": "vcam" }));
-                    app.state::<HealthMonitor>().ensure(serial.clone(), level, app.clone()).await;
+                    let _ = app.emit(
+                        "vcam:reconnected",
+                        serde_json::json!({
+                            "serial": active_serial,
+                            "oldSerial": serial,
+                            "profile": p,
+                        }),
+                    );
+                    let _ = app.emit(
+                        "device:reconnected",
+                        serde_json::json!({ "serial": active_serial, "oldSerial": serial, "kind": "vcam" }),
+                    );
+                    app.state::<HealthMonitor>().ensure(active_serial, level, app.clone()).await;
                     return;
                 }
                 Err(e) => last = e,
@@ -433,6 +450,7 @@ async fn reconnect_loop(
     let _ = app.emit("vcam:stopped", serde_json::json!({ "serial": serial, "error": msg }));
 }
 
+#[allow(clippy::too_many_arguments)]
 fn schedule_fps_fallback(
     mgr: VcamManager,
     serial: String,
@@ -440,13 +458,26 @@ fn schedule_fps_fallback(
     app: AppHandle,
     started_at_ms: u64,
     keep_pw: Option<Arc<PipeWireCamSession>>,
+    display_ctl: Option<Arc<DisplayPowerController>>,
 ) {
     tokio::spawn(async move {
-        match Box::pin(mgr.start_inner(serial.clone(), request, app.clone(), Some(started_at_ms), keep_pw.clone())).await {
+        match Box::pin(mgr.start_inner(
+            serial.clone(),
+            request,
+            app.clone(),
+            Some(started_at_ms),
+            keep_pw.clone(),
+            display_ctl.clone(),
+        ))
+        .await
+        {
             Ok(p) => {
                 let _ = app.emit("vcam:reconnected", serde_json::json!({ "serial": serial, "profile": p }));
             }
             Err(e) => {
+                if let Some(ctl) = display_ctl {
+                    ctl.shutdown().await;
+                }
                 drop(keep_pw);
                 let _ = app.emit("vcam:stopped", serde_json::json!({ "serial": serial, "error": e }));
             }
@@ -458,6 +489,10 @@ enum StartBundle {
     PipeWire {
         prof: ResolvedProfile,
         adb_path: PathBuf,
+        server_local: PathBuf,
+        version: String,
+        scrcpy_ver: (u32, u32),
+        ctl_jar_staged: bool,
         fwd_local: String,
         server: Child,
         server_log: SharedLog,
@@ -469,6 +504,8 @@ enum StartBundle {
         prof: ResolvedProfile,
         child: Child,
         log: SharedLog,
+        version: String,
+        scrcpy_ver: (u32, u32),
     },
 }
 
@@ -512,6 +549,9 @@ impl VcamManager {
                 if s.backend == LinuxVcamBackend::PipeWire {
                     f |= TRAY_PIPEWIRE;
                 }
+                if s.live_screen_off.load(Ordering::Relaxed) {
+                    f |= TRAY_SCREEN_OFF;
+                }
                 f
             }
             None => 0,
@@ -526,6 +566,7 @@ impl VcamManager {
             running: f & TRAY_RUNNING != 0,
             show_window: f & TRAY_WINDOW != 0,
             paused: f & TRAY_PAUSED != 0,
+            screen_off: f & TRAY_SCREEN_OFF != 0,
             consumer_active: f & TRAY_CONSUMER != 0,
             supports_live_controls: is_pw,
             mf_active: is_pw,
@@ -569,6 +610,95 @@ impl VcamManager {
             !sess.live_paused.load(Ordering::Relaxed)
         };
         self.set_paused(next, app).await
+    }
+
+    pub async fn set_screen_off(&self, screen_off: bool, app: &AppHandle) -> Result<bool, String> {
+        let (existing_ctl, serial, stay_awake) = {
+            let st = self.state.lock().await;
+            let Some(sess) = st.session.as_ref() else {
+                return Err("No hay cámara virtual activa".into());
+            };
+            (
+                sess.display_ctl.clone(),
+                sess.serial.clone(),
+                sess.request.stay_awake.unwrap_or(true),
+            )
+        };
+
+        let ctl = match existing_ctl {
+            Some(c) => c,
+            None => {
+                let t = profile::tools()?;
+                let version = scrcpy_version(&t.scrcpy).await?;
+                let ver = profile::parse_scrcpy_semver(&version);
+                let dummy_cancel = AtomicBool::new(false);
+                let created = DisplayPowerController::start(
+                    t.adb,
+                    t.server,
+                    version,
+                    ver,
+                    serial.clone(),
+                    stay_awake,
+                    false,
+                    false,
+                    &dummy_cancel,
+                )
+                .await?;
+                let mut st = self.state.lock().await;
+                if let Some(sess) = st.session.as_mut()
+                    && sess.serial == serial
+                {
+                    sess.display_ctl = Some(created.clone());
+                } else {
+                    drop(st);
+                    created.shutdown().await;
+                    return Err("La sesión de cámara virtual terminó".into());
+                }
+                created
+            }
+        };
+
+        let applied = ctl.set_screen_off(screen_off)?;
+        {
+            let mut st = self.state.lock().await;
+            if let Some(sess) = st.session.as_mut() {
+                sess.live_screen_off.store(applied, Ordering::SeqCst);
+                sess.request.screen_off = Some(applied);
+                let _ = app.emit(
+                    "vcam:state",
+                    serde_json::json!({
+                        "serial": sess.serial,
+                        "screenOff": applied,
+                        "paused": sess.live_paused.load(Ordering::Relaxed),
+                        "mirror": sess.live_mirror.load(Ordering::Relaxed),
+                        "consumerActive": sess.consumer_active.load(Ordering::Relaxed),
+                    }),
+                );
+                self.sync_active(&st);
+            }
+        }
+        crate::refresh_tray(app);
+        Ok(applied)
+    }
+
+    pub async fn toggle_screen_off(&self, app: &AppHandle) -> Result<bool, String> {
+        let next = {
+            let st = self.state.lock().await;
+            let Some(sess) = st.session.as_ref() else {
+                return Err("No hay cámara virtual activa".into());
+            };
+            !sess.live_screen_off.load(Ordering::Relaxed)
+        };
+        self.set_screen_off(next, app).await
+    }
+
+    pub async fn is_screen_off(&self) -> bool {
+        self.state
+            .lock()
+            .await
+            .session
+            .as_ref()
+            .is_some_and(|s| s.live_screen_off.load(Ordering::Relaxed))
     }
 
     pub async fn set_mirror(&self, mirror: bool, app: &AppHandle) -> Result<bool, String> {
@@ -647,18 +777,26 @@ impl VcamManager {
             return Ok(visible);
         }
         req.show_window = visible;
-        let (mut done, started_at) = {
+        let (mut done, started_at, display_ctl) = {
             let mut st = self.state.lock().await;
             let Some(sess) = st.session.take_if(|s| s.serial == serial) else {
                 return Err("No hay cámara virtual activa".into());
             };
             sess.quiet.store(true, Ordering::SeqCst);
             sess.stop.notify_one();
-            (sess.done, sess.started_at)
+            (sess.done, sess.started_at, sess.display_ctl)
         };
         let _ = tokio::time::timeout(Duration::from_secs(6), done.wait_for(|d| *d)).await;
         req.throttle = Some(throttle);
-        self.start_inner(serial.clone(), req, app.clone(), Some(started_at), None).await?;
+        if let Err(e) = self
+            .start_inner(serial.clone(), req, app.clone(), Some(started_at), None, display_ctl.clone())
+            .await
+        {
+            if let Some(ctl) = display_ctl {
+                ctl.shutdown().await;
+            }
+            return Err(e);
+        }
         crate::refresh_tray(app);
         let _ = app.emit("vcam:state", serde_json::json!({ "serial": serial, "showWindow": visible }));
         Ok(visible)
@@ -717,6 +855,7 @@ impl VcamManager {
                     running: true,
                     show_window: sess.request.show_window && !is_pw,
                     paused: sess.live_paused.load(Ordering::Relaxed),
+                    screen_off: sess.live_screen_off.load(Ordering::Relaxed),
                     always_on_top: sess.request.always_on_top.unwrap_or(false),
                     consumer_active: sess.consumer_active.load(Ordering::Relaxed),
                     supports_live_controls: is_pw,
@@ -735,6 +874,7 @@ impl VcamManager {
                 running: false,
                 show_window: false,
                 paused: false,
+                screen_off: false,
                 always_on_top: false,
                 consumer_active: false,
                 supports_live_controls: pw_ready,
@@ -867,11 +1007,14 @@ impl VcamManager {
         let decode_threads = if prof.width.max(prof.height) > 1920 || prof.fps > 30 { 2 } else { 1 };
         let scid = format!("{:08x}", random_scid());
         let port = free_local_port().map_err(|e| (e, Some(Box::new(prof.clone()))))?;
-        let server_local_str = t.server.to_string_lossy().to_string();
+        let server_local = t.server.clone();
+        let server_local_str = server_local.to_string_lossy().to_string();
 
         run_adb(&adb_path, &["-s", serial, "push", &server_local_str, DEVICE_SERVER_PATH])
             .await
             .map_err(|e| (e, Some(Box::new(prof.clone()))))?;
+        check_cancel()?;
+        let ctl_jar_staged = display_power::stage_ctl_jar_from_server(&adb_path, serial).await;
         check_cancel()?;
         let fwd_local = format!("tcp:{port}");
         let fwd_remote = format!("localabstract:scrcpy_{scid}");
@@ -957,6 +1100,10 @@ impl VcamManager {
         Ok(StartBundle::PipeWire {
             prof,
             adb_path,
+            server_local,
+            version,
+            scrcpy_ver,
+            ctl_jar_staged,
             fwd_local,
             server,
             server_log,
@@ -1069,7 +1216,13 @@ impl VcamManager {
             tokio::time::sleep(Duration::from_millis(120)).await;
         }
 
-        Ok(StartBundle::V4l2 { prof, child, log })
+        Ok(StartBundle::V4l2 {
+            prof,
+            child,
+            log,
+            version: scrcpy_ver_str,
+            scrcpy_ver,
+        })
     }
 
     pub async fn start(
@@ -1078,7 +1231,7 @@ impl VcamManager {
         request: ProfileRequest,
         app: AppHandle,
     ) -> Result<ResolvedProfile, String> {
-        self.start_inner(serial, request, app, None, None).await
+        self.start_inner(serial, request, app, None, None, None).await
     }
 
     async fn start_inner(
@@ -1088,6 +1241,7 @@ impl VcamManager {
         app: AppHandle,
         keep_started_at: Option<u64>,
         keep_pw: Option<Arc<PipeWireCamSession>>,
+        keep_ctl: Option<Arc<DisplayPowerController>>,
     ) -> Result<ResolvedProfile, String> {
         let cancel = Arc::new(AtomicBool::new(false));
         let prev_done = {
@@ -1100,6 +1254,9 @@ impl VcamManager {
             }
             let done = st.session.take().map(|sess| {
                 sess.quiet.store(true, Ordering::SeqCst);
+                if let Some(ref c) = sess.display_ctl {
+                    c.close_sync();
+                }
                 sess.stop.notify_one();
                 sess.done
             });
@@ -1157,7 +1314,65 @@ impl VcamManager {
             None
         };
 
+        let want_screen_off = request.screen_off.unwrap_or(false);
+        let display_ctl: Option<Arc<DisplayPowerController>> = match keep_ctl {
+            Some(existing) if existing.serial() == serial => {
+                if existing.is_screen_off() != want_screen_off {
+                    let _ = existing.set_screen_off(want_screen_off);
+                }
+                Some(existing)
+            }
+            old => {
+                if let Some(prev_ctl) = old {
+                    prev_ctl.shutdown().await;
+                }
+                let ctl_meta = match &bundle {
+                    StartBundle::PipeWire {
+                        adb_path,
+                        server_local,
+                        version,
+                        scrcpy_ver,
+                        ctl_jar_staged,
+                        ..
+                    } => Some((
+                        adb_path.clone(),
+                        server_local.clone(),
+                        version.clone(),
+                        *scrcpy_ver,
+                        *ctl_jar_staged,
+                    )),
+                    StartBundle::V4l2 { version, scrcpy_ver, .. } => {
+                        if want_screen_off || *scrcpy_ver >= (4, 0) {
+                            profile::tools()
+                                .ok()
+                                .map(|t| (t.adb, t.server, version.clone(), *scrcpy_ver, false))
+                        } else {
+                            None
+                        }
+                    }
+                };
+                match ctl_meta {
+                    Some((adb_p, srv_p, ver_s, ver_t, staged)) => DisplayPowerController::start(
+                        adb_p,
+                        srv_p,
+                        ver_s,
+                        ver_t,
+                        serial.clone(),
+                        request.stay_awake.unwrap_or(true),
+                        want_screen_off,
+                        staged,
+                        &cancel,
+                    )
+                    .await
+                    .ok(),
+                    None => None,
+                }
+            }
+        };
+        let initial_screen_off = display_ctl.as_ref().is_some_and(|c| c.is_screen_off());
+
         let live_paused = Arc::new(AtomicBool::new(false));
+        let live_screen_off = Arc::new(AtomicBool::new(initial_screen_off));
         let live_mirror = Arc::new(AtomicBool::new(prof_out.mirror));
         let consumer_active = Arc::new(AtomicBool::new(false));
 
@@ -1170,6 +1385,9 @@ impl VcamManager {
             if !is_mine || cancel.load(Ordering::SeqCst) {
                 self.sync_active(&st);
                 drop(st);
+                if let Some(ctl) = display_ctl {
+                    ctl.shutdown().await;
+                }
                 match bundle {
                     StartBundle::PipeWire { mut server, adb_path, fwd_local, .. } => {
                         let _ = server.kill().await;
@@ -1197,7 +1415,9 @@ impl VcamManager {
                 stop: stop.clone(),
                 quiet: quiet.clone(),
                 done: done_rx,
+                display_ctl: display_ctl.clone(),
                 live_paused: live_paused.clone(),
+                live_screen_off: live_screen_off.clone(),
                 live_mirror: live_mirror.clone(),
                 consumer_active: consumer_active.clone(),
             });
@@ -1211,6 +1431,7 @@ impl VcamManager {
         let started_at_ms = keep_started_at.unwrap_or_else(now_ms);
         let prof_for_sup = prof_out.clone();
         let tray_flags_w = self.tray_flags.clone();
+        let display_ctl_sup = display_ctl;
 
         match bundle {
             StartBundle::PipeWire {
@@ -1343,7 +1564,8 @@ impl VcamManager {
                     let will_reconnect = !will_fallback_fps
                         && !quiet.load(Ordering::SeqCst)
                         && error.is_some()
-                        && started.elapsed() >= Duration::from_secs(4);
+                        && started.elapsed() >= Duration::from_secs(2)
+                        && got_frame.load(Ordering::Relaxed);
                     let mut reconnect_cancel: Option<Arc<AtomicBool>> = None;
                     {
                         let mut st = mgr.state.lock().await;
@@ -1374,8 +1596,11 @@ impl VcamManager {
                                 )
                             }),
                         );
-                        schedule_fps_fallback(mgr, serial, request, app, started_at_ms, pw_sup);
+                        schedule_fps_fallback(mgr, serial, request, app, started_at_ms, pw_sup, display_ctl_sup);
                     } else if !quiet.load(Ordering::SeqCst) {
+                        if let Some(ctl) = display_ctl_sup {
+                            ctl.shutdown().await;
+                        }
                         if let (Some(err), Some(cancel)) = (error.clone(), reconnect_cancel) {
                             schedule_reconnect(mgr, serial, request, app, err, cancel, pw_sup);
                         } else {
@@ -1452,8 +1677,11 @@ impl VcamManager {
                                 )
                             }),
                         );
-                        schedule_fps_fallback(mgr, serial, request, app, started_at_ms, None);
+                        schedule_fps_fallback(mgr, serial, request, app, started_at_ms, None, display_ctl_sup);
                     } else if !quiet.load(Ordering::SeqCst) {
+                        if let Some(ctl) = display_ctl_sup {
+                            ctl.shutdown().await;
+                        }
                         if let (Some(err), Some(cancel)) = (error.clone(), reconnect_cancel) {
                             schedule_reconnect(mgr, serial, request, app, err, cancel, None);
                         } else {
@@ -1506,7 +1734,7 @@ impl VcamManager {
         throttle: u8,
         app: AppHandle,
     ) -> Result<ResolvedProfile, String> {
-        let (mut request, mut done, started_at) = {
+        let (mut request, mut done, started_at, display_ctl) = {
             let mut st = self.state.lock().await;
             let Some(sess) = st.session.take_if(|s| s.serial == serial) else {
                 return Err("No hay cámara virtual activa en ese teléfono".into());
@@ -1515,18 +1743,35 @@ impl VcamManager {
             sess.stop.notify_one();
             let keep_window = sess.request.show_window;
             let keep_topmost = sess.request.always_on_top;
+            let keep_screen_off = sess.live_screen_off.load(Ordering::Relaxed);
             let mut req = new_request.unwrap_or(sess.request);
             req.show_window = keep_window;
             if req.always_on_top.is_none() {
                 req.always_on_top = keep_topmost;
             }
-            (req, sess.done, sess.started_at)
+            if req.screen_off.is_none() {
+                req.screen_off = Some(keep_screen_off);
+            }
+            (req, sess.done, sess.started_at, sess.display_ctl)
         };
         let _ = tokio::time::timeout(Duration::from_secs(6), done.wait_for(|d| *d)).await;
         request.throttle = Some(throttle);
-        match self.start_inner(serial.to_string(), request, app.clone(), Some(started_at), None).await {
+        match self
+            .start_inner(
+                serial.to_string(),
+                request,
+                app.clone(),
+                Some(started_at),
+                None,
+                display_ctl.clone(),
+            )
+            .await
+        {
             Ok(p) => Ok(p),
             Err(e) => {
+                if let Some(ctl) = display_ctl {
+                    ctl.shutdown().await;
+                }
                 let _ = app.emit("vcam:stopped", serde_json::json!({ "serial": serial, "error": e }));
                 Err(e)
             }
@@ -1542,6 +1787,9 @@ impl VcamManager {
             cancel.store(true, Ordering::SeqCst);
         }
         if let Some(sess) = st.session.take() {
+            if let Some(ref ctl) = sess.display_ctl {
+                ctl.close_sync();
+            }
             sess.stop.notify_one();
         }
         self.sync_active(&st);
@@ -1549,7 +1797,7 @@ impl VcamManager {
     }
 
     pub async fn stop_and_wait(&self, max_wait: Duration) {
-        let done = {
+        let (done, ctl) = {
             let mut st = self.state.lock().await;
             if let Some(cancel) = st.starting.take() {
                 cancel.store(true, Ordering::SeqCst);
@@ -1557,14 +1805,23 @@ impl VcamManager {
             if let Some(cancel) = st.reconnecting.take() {
                 cancel.store(true, Ordering::SeqCst);
             }
-            let done = st.session.take().map(|sess| {
-                sess.quiet.store(true, Ordering::SeqCst);
-                sess.stop.notify_one();
-                sess.done
-            });
+            let (done, ctl) = match st.session.take() {
+                Some(sess) => {
+                    sess.quiet.store(true, Ordering::SeqCst);
+                    if let Some(ref c) = sess.display_ctl {
+                        c.close_sync();
+                    }
+                    sess.stop.notify_one();
+                    (Some(sess.done), sess.display_ctl)
+                }
+                None => (None, None),
+            };
             self.sync_active(&st);
-            done
+            (done, ctl)
         };
+        if let Some(c) = ctl {
+            c.shutdown().await;
+        }
         if let Some(mut rx) = done {
             let _ = tokio::time::timeout(max_wait, rx.wait_for(|d| *d)).await;
         }

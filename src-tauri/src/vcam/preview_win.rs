@@ -96,6 +96,7 @@ const CMD_TORCH: usize = 6;
 const CMD_FULLSCREEN: usize = 7;
 const CMD_HIDE: usize = 8;
 const CMD_STOP: usize = 9;
+const CMD_SCREEN_OFF: usize = 10;
 
 /// Color de fondo oscuro (`#0b1512` en formato Win32 `COLORREF` 0x00BBGGRR).
 const BG_COLORREF: u32 = 0x0012_150B;
@@ -106,6 +107,7 @@ pub enum PreviewAction {
     ToggleTopmost,
     ToggleMirror,
     TogglePause,
+    ToggleScreenOff,
     SwitchFacing,
     ToggleOrientation,
     ToggleTorch,
@@ -119,6 +121,7 @@ pub struct PreviewMenuState {
     pub topmost: bool,
     pub mirror: bool,
     pub paused: bool,
+    pub screen_off: bool,
     pub is_back: bool,
     pub torch: bool,
     pub is_vertical: bool,
@@ -749,6 +752,7 @@ unsafe fn show_context_menu(hwnd: Hwnd, local: &mut WindowLocal, mut x: i32, mut
         add(chk(st.topmost), CMD_TOPMOST, "Siempre encima\tT");
         add(chk(st.mirror), CMD_MIRROR, "Efecto espejo\tM");
         add(chk(st.paused), CMD_PAUSE, "Pausar webcam (privacidad)\tP");
+        add(chk(st.screen_off), CMD_SCREEN_OFF, "Apagar pantalla del teléfono (ahorro)\tS");
         AppendMenuW(hmenu, MF_SEPARATOR, 0, std::ptr::null());
         add(
             MF_STRING,
@@ -785,6 +789,7 @@ unsafe fn show_context_menu(hwnd: Hwnd, local: &mut WindowLocal, mut x: i32, mut
             CMD_TOPMOST => dispatch_action(&local.shared, PreviewAction::ToggleTopmost),
             CMD_MIRROR => dispatch_action(&local.shared, PreviewAction::ToggleMirror),
             CMD_PAUSE => dispatch_action(&local.shared, PreviewAction::TogglePause),
+            CMD_SCREEN_OFF => dispatch_action(&local.shared, PreviewAction::ToggleScreenOff),
             CMD_FACING => dispatch_action(&local.shared, PreviewAction::SwitchFacing),
             CMD_ORIENT => dispatch_action(&local.shared, PreviewAction::ToggleOrientation),
             CMD_TORCH => dispatch_action(&local.shared, PreviewAction::ToggleTorch),
@@ -1021,6 +1026,7 @@ unsafe extern "system" fn wnd_proc(hwnd: Hwnd, msg: u32, w_param: usize, l_param
                         0x54 => dispatch_action(&local.shared, PreviewAction::ToggleTopmost), // T
                         0x4D => dispatch_action(&local.shared, PreviewAction::ToggleMirror), // M
                         0x50 => dispatch_action(&local.shared, PreviewAction::TogglePause), // P
+                        0x53 => dispatch_action(&local.shared, PreviewAction::ToggleScreenOff), // S
                         0x43 => dispatch_action(&local.shared, PreviewAction::SwitchFacing), // C
                         0x4F => dispatch_action(&local.shared, PreviewAction::ToggleOrientation), // O
                         0x4C => dispatch_action(&local.shared, PreviewAction::ToggleTorch), // L

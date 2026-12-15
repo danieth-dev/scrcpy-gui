@@ -94,6 +94,7 @@ impl ScrcpyOptions {
             show_window: false,
             always_on_top: self.always_on_top,
             stay_awake: self.stay_awake,
+            screen_off: self.screen_off,
         }
     }
 
@@ -820,8 +821,8 @@ impl ScrcpyManager {
 
 // ── Reconexión automática ─────────────────────────────────────────────────
 
-const RECONNECT_ATTEMPTS: u32 = 3;
-const RECONNECT_WAIT_DEVICE: Duration = Duration::from_secs(20);
+const RECONNECT_ATTEMPTS: u32 = 6;
+const RECONNECT_WAIT_DEVICE: Duration = Duration::from_secs(15);
 
 /// Función normal (no async) para cortar el ciclo de tipos
 /// launch -> monitor -> reconexión -> launch.
@@ -851,29 +852,36 @@ async fn reconnect_task(app: AppHandle, serial: String, options: ScrcpyOptions, 
             "scrcpy:reconnecting",
             serde_json::json!({ "serial": serial, "attempt": attempt, "of": RECONNECT_ATTEMPTS, "reason": last }),
         );
-        let online = match &tools {
-            Ok(t) => profile::wait_for_device(&t.adb, &serial, RECONNECT_WAIT_DEVICE).await,
-            Err(_) => false,
+        let live_serial = match &tools {
+            Ok(t) => profile::wait_for_device_resolving(&t.adb, &serial, RECONNECT_WAIT_DEVICE).await,
+            Err(_) => None,
         };
         if !still_wanted(mgr.clone(), serial.clone()).await {
             return; // el usuario la detuvo; la UI ya lo sabe
         }
-        if online {
+        if let Some(active_serial) = live_serial {
             tokio::time::sleep(Duration::from_secs(1)).await;
             if !still_wanted(mgr.clone(), serial.clone()).await {
                 return;
             }
-            let res = mgr.launch_inner(app.clone(), serial.clone(), options.clone()).await;
+            let res = mgr
+                .launch_inner(app.clone(), active_serial.clone(), options.clone())
+                .await;
             if res.ok {
                 mgr.reconnecting.lock().await.remove(&serial);
                 mgr.sync_active().await;
                 let _ = app.emit(
                     "scrcpy:reconnected",
-                    serde_json::json!({ "serial": serial, "pid": res.pid, "profile": res.profile }),
+                    serde_json::json!({
+                        "serial": active_serial,
+                        "oldSerial": serial,
+                        "pid": res.pid,
+                        "profile": res.profile,
+                    }),
                 );
                 let level = options.throttle.unwrap_or(0);
                 app.state::<crate::health::HealthMonitor>()
-                    .ensure(serial.clone(), level, app.clone())
+                    .ensure(active_serial, level, app.clone())
                     .await;
                 return;
             }

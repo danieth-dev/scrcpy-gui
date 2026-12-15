@@ -36,8 +36,23 @@ use crate::tools::sanitize_host_cmd;
 const QR_TIMEOUT: Duration = Duration::from_secs(180);
 const QR_HINT_AFTER: Duration = Duration::from_secs(20);
 const QR_POLL_INTERVAL: Duration = Duration::from_millis(200);
-const AUTO_CONNECT_SCAN_GAP: Duration = Duration::from_secs(8);
-const AUTO_CONNECT_RETRY_COOLDOWN: Duration = Duration::from_secs(60);
+const AUTO_CONNECT_SCAN_GAP: Duration = Duration::from_secs(3);
+/// Enfriamiento corto para teléfonos ya conocidos de este PC (tras desbloquear/despertar).
+const KNOWN_RETRY_COOLDOWN: Duration = Duration::from_secs(8);
+/// Enfriamiento más largo para teléfonos desconocidos o ajenos en redes compartidas.
+const UNKNOWN_RETRY_COOLDOWN: Duration = Duration::from_secs(45);
+/// Intervalo mínimo entre consultas multicast activas `_adb-tls-connect._tcp.local.`.
+const REPROBE_CONNECT_GAP: Duration = Duration::from_secs(6);
+
+static AUTO_RECONNECT_ENABLED: AtomicBool = AtomicBool::new(true);
+
+pub fn set_auto_reconnect_enabled(enabled: bool) {
+    AUTO_RECONNECT_ENABLED.store(enabled, Ordering::SeqCst);
+}
+
+pub fn is_auto_reconnect_enabled() -> bool {
+    AUTO_RECONNECT_ENABLED.load(Ordering::Relaxed)
+}
 
 const PAIRING_TYPE_LOCAL: &str = "_adb-tls-pairing._tcp.local.";
 const CONNECT_TYPE_LOCAL: &str = "_adb-tls-connect._tcp.local.";
@@ -251,38 +266,68 @@ fn resolved_to_mdns_service(resolved: &ResolvedService) -> Option<MdnsService> {
 struct NativeMdns {
     daemon: ServiceDaemon,
     services: Arc<Mutex<HashMap<String, MdnsService>>>,
+    last_reprobe: Mutex<Instant>,
 }
 
 impl NativeMdns {
-    fn start() -> Option<Self> {
-        let daemon = ServiceDaemon::new().ok()?;
-        let services: Arc<Mutex<HashMap<String, MdnsService>>> = Arc::new(Mutex::new(HashMap::new()));
-
+    fn spawn_connect_listener(daemon: &ServiceDaemon, services: Arc<Mutex<HashMap<String, MdnsService>>>) {
         if let Ok(rx) = daemon.browse(CONNECT_TYPE_LOCAL) {
-            let map = services.clone();
             std::thread::spawn(move || {
                 while let Ok(ev) = rx.recv() {
                     match ev {
                         ServiceEvent::ServiceResolved(info) => {
                             let key = info.fullname.clone();
                             if let Some(svc) = resolved_to_mdns_service(&info) {
-                                map.lock().unwrap().insert(key, svc);
+                                services.lock().unwrap().insert(key, svc);
                             }
                         }
                         ServiceEvent::ServiceRemoved(_, fullname) => {
-                            map.lock().unwrap().remove(&fullname);
+                            services.lock().unwrap().remove(&fullname);
                         }
                         _ => {}
                     }
                 }
             });
         }
+    }
 
-        Some(Self { daemon, services })
+    fn start() -> Option<Self> {
+        let daemon = ServiceDaemon::new().ok()?;
+        let services: Arc<Mutex<HashMap<String, MdnsService>>> = Arc::new(Mutex::new(HashMap::new()));
+        Self::spawn_connect_listener(&daemon, services.clone());
+        Some(Self {
+            daemon,
+            services,
+            last_reprobe: Mutex::new(Instant::now()),
+        })
     }
 
     fn snapshot(&self) -> Vec<MdnsService> {
         self.services.lock().unwrap().values().cloned().collect()
+    }
+
+    /// Descarta un endpoint muerto de la caché local cuando `adb connect` falla,
+    /// para no bloquear un puerto nuevo anunciado tras despertar el teléfono.
+    fn remove_endpoint(&self, endpoint: &str) {
+        self.services
+            .lock()
+            .unwrap()
+            .retain(|_, svc| svc.endpoint != endpoint);
+    }
+
+    /// Dispara una consulta multicast PTR fresca para `_adb-tls-connect._tcp.local.`.
+    /// Necesario porque RFC 6762 espacia las consultas automáticas de `mdns-sd` a
+    /// minutos/horas tras el arranque, y al despertar el teléfono muchos routers
+    /// descartan el anuncio espontáneo.
+    fn reprobe_connect(&self, min_gap: Duration) -> bool {
+        let mut last = self.last_reprobe.lock().unwrap();
+        if last.elapsed() < min_gap {
+            return false;
+        }
+        *last = Instant::now();
+        let _ = self.daemon.stop_browse(CONNECT_TYPE_LOCAL);
+        Self::spawn_connect_listener(&self.daemon, self.services.clone());
+        true
     }
 
     /// Inicia una búsqueda activa dedicada para `_adb-tls-pairing._tcp.local.`
@@ -349,14 +394,16 @@ pub async fn check_mdns() -> bool {
 }
 
 pub async fn list_services() -> Vec<MdnsService> {
-    let native = native_mdns().map(NativeMdns::snapshot).unwrap_or_default();
     let (adb_out, avahi_pair, avahi_conn) = tokio::join!(
         adb_quiet(["mdns", "services"], 2000),
         list_avahi_services("_adb-tls-pairing._tcp"),
         list_avahi_services("_adb-tls-connect._tcp"),
     );
     let adb_svcs = parse_mdns_services(&adb_out);
-    merge_services([native, adb_svcs, avahi_pair, avahi_conn])
+    let native = native_mdns().map(NativeMdns::snapshot).unwrap_or_default();
+    // Priorizar siempre fuentes consultadas en vivo (`adb mdns services` / `avahi-browse`)
+    // sobre la caché de `mdns-sd` para que un puerto nuevo tras despertar reemplace al antiguo.
+    merge_services([adb_svcs, avahi_pair, avahi_conn, native])
 }
 
 // ── Generación segura de credenciales y QR ───────────────────────────────
@@ -459,12 +506,15 @@ pub fn generate_qr_payload() -> Result<QrPayload, String> {
 #[derive(Default)]
 struct AutoConnectState {
     last_scan: Option<Instant>,
-    /// Endpoints intentados recientemente (para no martillar teléfonos ajenos).
-    attempts: HashMap<String, Instant>,
+    /// Endpoints intentados recientemente `(instante, es_conocido)` para enfriamiento adaptativo.
+    attempts: HashMap<String, (Instant, bool)>,
     /// Hosts o nombres desconectados manualmente por el usuario.
     suppressed: HashSet<String>,
     /// Últimos servicios `_adb-tls-connect._tcp` detectados en la red.
     discovered: Vec<MdnsService>,
+    /// Último endpoint conocido de teléfonos YA conectados a este PC (permite
+    /// reconectar tras despertar aunque Android no reenvíe anuncio mDNS).
+    last_known: HashMap<String, MdnsService>,
 }
 
 fn auto_state() -> &'static Mutex<AutoConnectState> {
@@ -483,11 +533,56 @@ fn key_from_serial(serial_or_host: &str) -> String {
     }
 }
 
+/// Extrae el prefijo estable de hardware de un nombre mDNS de Android (`adb-<HW>-<TAG>` → `adb-<HW>-`).
+pub fn tls_hw_prefix(serial_or_name: &str) -> Option<String> {
+    let base = serial_or_name
+        .trim()
+        .split("._adb-tls-")
+        .next()
+        .unwrap_or(serial_or_name.trim());
+    let rest = base.strip_prefix("adb-")?;
+    let (hw, _) = rest.split_once('-')?;
+    if hw.len() >= 4 {
+        Some(format!("adb-{hw}-"))
+    } else {
+        None
+    }
+}
+
+/// Comprueba si un servicio mDNS pertenece al mismo teléfono que `serial_hint`
+/// (por nombre TLS exacto, mismo prefijo `adb-<HW>-` o misma IP).
+pub fn service_matches_hint(svc: &MdnsService, serial_hint: &str) -> bool {
+    let hint = serial_hint.trim();
+    if hint.is_empty() {
+        return false;
+    }
+    if svc.endpoint == hint {
+        return true;
+    }
+    if let Some((hint_host, _)) = split_endpoint(hint) {
+        return svc.host == hint_host;
+    }
+    let hint_name = hint.split("._adb-tls-").next().unwrap_or(hint);
+    if !hint_name.is_empty() && svc.name == hint_name {
+        return true;
+    }
+    if let Some(hw_prefix) = tls_hw_prefix(hint)
+        && svc.name.starts_with(&hw_prefix)
+    {
+        return true;
+    }
+    false
+}
+
 /// Evita reconectar automáticamente un teléfono que el usuario acaba de desconectar.
 pub fn mark_manually_disconnected(serial_or_host: &str) {
     let key = key_from_serial(serial_or_host);
     if !key.is_empty() {
-        auto_state().lock().unwrap().suppressed.insert(key);
+        let mut st = auto_state().lock().unwrap();
+        st.suppressed.insert(key.clone());
+        st.last_known.retain(|k, svc| {
+            k != &key && svc.host != key && svc.name != key && !service_matches_hint(svc, serial_or_host)
+        });
     }
 }
 
@@ -495,12 +590,125 @@ pub fn mark_manually_disconnected(serial_or_host: &str) {
 pub fn clear_manually_disconnected(serial_or_host: &str) {
     let key = key_from_serial(serial_or_host);
     if !key.is_empty() {
-        auto_state().lock().unwrap().suppressed.remove(&key);
+        let mut st = auto_state().lock().unwrap();
+        st.suppressed.remove(&key);
+        st.attempts.retain(|ep, _| {
+            split_endpoint(ep).is_none_or(|(h, _)| h != key) && ep != serial_or_host
+        });
     }
+}
+
+/// Guarda el endpoint conocido de un teléfono Wi-Fi actualmente online (`state == "device"`)
+/// para poder reconectarlo rápido tras bloqueo/desbloqueo incluso si `mdnsd` calla.
+pub fn remember_online_wifi(serial: &str, ip: &str) {
+    let mut st = auto_state().lock().unwrap();
+    // Si ya conocemos el servicio mDNS de este serial o IP, recordarlo como fiable.
+    let mut matched: Option<MdnsService> = st
+        .discovered
+        .iter()
+        .find(|svc| service_matches_hint(svc, serial) || (!ip.is_empty() && svc.host == ip))
+        .cloned();
+    if matched.is_none()
+        && let Some(native) = native_mdns()
+    {
+        matched = native
+            .snapshot()
+            .into_iter()
+            .find(|svc| svc.is_connect() && (service_matches_hint(svc, serial) || (!ip.is_empty() && svc.host == ip)));
+    }
+    if matched.is_none()
+        && let Some((host, port)) = split_endpoint(serial)
+    {
+        matched = Some(MdnsService {
+            name: host.clone(),
+            service_type: "_adb-tls-connect._tcp".to_string(),
+            endpoint: serial.to_string(),
+            host,
+            port,
+        });
+    }
+    if let Some(svc) = matched {
+        if st.suppressed.contains(&svc.host) || st.suppressed.contains(&svc.name) {
+            return;
+        }
+        // Limpiar enfriamiento si el dispositivo volvió a estar online.
+        st.attempts.remove(&svc.endpoint);
+        let store_key = if !svc.name.is_empty() {
+            svc.name.clone()
+        } else {
+            svc.host.clone()
+        };
+        // Evitar duplicados antiguos del mismo host al rotar puerto.
+        st.last_known.retain(|k, old| k == &store_key || old.host != svc.host);
+        st.last_known.insert(store_key, svc);
+    }
+}
+
+/// Busca candidatos `_adb-tls-connect._tcp` actuales (y el último conocido) para
+/// reconectar un teléfono concreto cuyo puerto o enlace Wi-Fi cayó.
+pub async fn find_wifi_candidates_for(serial_hint: &str) -> Vec<MdnsService> {
+    if let Some(native) = native_mdns()
+        && native.reprobe_connect(Duration::from_secs(4))
+    {
+        tokio::time::sleep(Duration::from_millis(220)).await;
+    }
+
+    let live: Vec<MdnsService> = list_services()
+        .await
+        .into_iter()
+        .filter(MdnsService::is_connect)
+        .collect();
+
+    let known_snapshot: Vec<MdnsService> = {
+        let mut st = auto_state().lock().unwrap();
+        st.discovered = live.clone();
+        st.last_known.values().cloned().collect()
+    };
+
+    let mut out: Vec<MdnsService> = Vec::new();
+    let mut seen: HashSet<String> = HashSet::new();
+
+    // 1. Coincidencias exactas/prefijo/host anunciadas en vivo ahora mismo.
+    for svc in &live {
+        if service_matches_hint(svc, serial_hint) && seen.insert(svc.endpoint.clone()) {
+            out.push(svc.clone());
+        }
+    }
+    // 2. Último endpoint conocido del mismo teléfono (por si `mdnsd` no reanunció tras despertar).
+    for svc in &known_snapshot {
+        if service_matches_hint(svc, serial_hint) && seen.insert(svc.endpoint.clone()) {
+            out.push(svc.clone());
+        }
+    }
+    // 3. Si el hint era IP:puerto y aún no aparece, incluirlo al final como respaldo.
+    if let Some((host, port)) = split_endpoint(serial_hint)
+        && seen.insert(serial_hint.to_string())
+    {
+        out.push(MdnsService {
+            name: host.clone(),
+            service_type: "_adb-tls-connect._tcp".to_string(),
+            endpoint: serial_hint.to_string(),
+            host,
+            port,
+        });
+    }
+    out
 }
 
 pub fn cached_discovered_connect_services() -> Vec<MdnsService> {
     auto_state().lock().unwrap().discovered.clone()
+}
+
+fn is_service_online(svc: &MdnsService, online_serials: &[String], online_ips: &HashSet<String>) -> bool {
+    if online_ips.contains(&svc.host) {
+        return true;
+    }
+    online_serials.iter().any(|s| {
+        s == &svc.endpoint
+            || (!svc.name.is_empty() && s.starts_with(&svc.name))
+            || s.starts_with(&format!("{}:", svc.host))
+            || service_matches_hint(svc, s)
+    })
 }
 
 /// Busca servicios `_adb-tls-connect._tcp` por mDNS y conecta automáticamente los
@@ -524,29 +732,70 @@ pub async fn auto_connect_discovered(
         return false;
     }
 
+    let auto_enabled = is_auto_reconnect_enabled();
+
+    // Si hay teléfonos conocidos desconectados (o ningún teléfono online), enviar una
+    // consulta multicast fresca para detectar al instante teléfonos recién desbloqueados.
+    let need_reprobe = {
+        let st = auto_state().lock().unwrap();
+        online_serials.is_empty()
+            || st
+                .last_known
+                .values()
+                .any(|k| !is_service_online(k, online_serials, online_ips))
+    };
+    if need_reprobe
+        && let Some(native) = native_mdns()
+        && native.reprobe_connect(REPROBE_CONNECT_GAP)
+    {
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    }
+
     let services: Vec<MdnsService> = list_services()
         .await
         .into_iter()
         .filter(MdnsService::is_connect)
         .collect();
 
-    let to_try: Vec<MdnsService> = {
+    let to_try: Vec<(MdnsService, bool)> = {
         let mut st = auto_state().lock().unwrap();
         st.discovered = services.clone();
-        // Limpiar enfriamientos antiguos.
-        st.attempts
-            .retain(|_, t| t.elapsed() < AUTO_CONNECT_RETRY_COOLDOWN);
+        if !auto_enabled {
+            return false;
+        }
+        // Limpiar enfriamientos vencidos (8 s conocidos, 45 s desconocidos).
+        st.attempts.retain(|_, (t, known)| {
+            let cap = if *known { KNOWN_RETRY_COOLDOWN } else { UNKNOWN_RETRY_COOLDOWN };
+            t.elapsed() < cap
+        });
 
-        services
+        let mut candidates: Vec<(MdnsService, bool)> = Vec::new();
+        let mut seen_ep: HashSet<String> = HashSet::new();
+
+        // 1. Servicios anunciados en vivo ahora mismo.
+        for svc in services {
+            let is_known = st
+                .last_known
+                .values()
+                .any(|k| k.host == svc.host || k.name == svc.name || service_matches_hint(&svc, &k.name));
+            if seen_ep.insert(svc.endpoint.clone()) {
+                candidates.push((svc, is_known));
+            }
+        }
+        // 2. Últimos endpoints conocidos de teléfonos de este PC (por si Android no reanunció mDNS).
+        let known_list: Vec<MdnsService> = st.last_known.values().cloned().collect();
+        for svc in known_list {
+            // Si ya hay un servicio en vivo para el mismo host con otro puerto, preferir el nuevo.
+            let has_newer_for_host = candidates.iter().any(|(c, _)| c.host == svc.host);
+            if !has_newer_for_host && seen_ep.insert(svc.endpoint.clone()) {
+                candidates.push((svc, true));
+            }
+        }
+
+        candidates
             .into_iter()
-            .filter(|svc| {
-                // Evitar conectar si ya está online (por IP o por mDNS serial).
-                if online_ips.contains(&svc.host) {
-                    return false;
-                }
-                if online_serials.iter().any(|s| {
-                    s == &svc.endpoint || s.starts_with(&svc.name) || s.starts_with(&format!("{}:", svc.host))
-                }) {
+            .filter(|(svc, is_known)| {
+                if is_service_online(svc, online_serials, online_ips) {
                     return false;
                 }
                 if st.suppressed.contains(&svc.host) || st.suppressed.contains(&svc.name) {
@@ -555,18 +804,37 @@ pub async fn auto_connect_discovered(
                 if st.attempts.contains_key(&svc.endpoint) {
                     return false;
                 }
-                st.attempts.insert(svc.endpoint.clone(), Instant::now());
+                st.attempts
+                    .insert(svc.endpoint.clone(), (Instant::now(), *is_known));
                 true
             })
             .collect()
     };
 
     let mut connected_any = false;
-    for svc in to_try {
-        if let Ok(out) = run_adb(["connect", &svc.endpoint], 3500).await {
-            let low = out.to_lowercase();
-            if low.contains("connected to") || low.contains("already connected") {
-                connected_any = true;
+    for (svc, _) in to_try {
+        match run_adb(["connect", &svc.endpoint], 2800).await {
+            Ok(out) => {
+                let low = out.to_lowercase();
+                if low.contains("connected to") || low.contains("already connected") {
+                    connected_any = true;
+                    let mut st = auto_state().lock().unwrap();
+                    st.attempts.remove(&svc.endpoint);
+                    let store_key = if !svc.name.is_empty() {
+                        svc.name.clone()
+                    } else {
+                        svc.host.clone()
+                    };
+                    st.last_known.retain(|k, old| k == &store_key || old.host != svc.host);
+                    st.last_known.insert(store_key, svc);
+                } else if let Some(native) = native_mdns() {
+                    native.remove_endpoint(&svc.endpoint);
+                }
+            }
+            Err(_) => {
+                if let Some(native) = native_mdns() {
+                    native.remove_endpoint(&svc.endpoint);
+                }
             }
         }
     }
@@ -900,5 +1168,42 @@ adb-v6-test\t_adb-tls-connect._tcp\t[fe80::1]:42000
         assert!(auto_state().lock().unwrap().suppressed.contains("192.168.99.99"));
         clear_manually_disconnected("192.168.99.99:41000");
         assert!(!auto_state().lock().unwrap().suppressed.contains("192.168.99.99"));
+    }
+
+    #[test]
+    fn merge_services_prefers_fresh_adb_port_over_stale_native_cache() {
+        let fresh_adb = vec![MdnsService {
+            name: "adb-TESTHW01-TAGA".into(),
+            service_type: "_adb-tls-connect._tcp".into(),
+            endpoint: "192.168.1.50:42100".into(),
+            host: "192.168.1.50".into(),
+            port: "42100".into(),
+        }];
+        let stale_native = vec![MdnsService {
+            name: "adb-TESTHW01-TAGA".into(),
+            service_type: "_adb-tls-connect._tcp".into(),
+            endpoint: "192.168.1.50:37000".into(),
+            host: "192.168.1.50".into(),
+            port: "37000".into(),
+        }];
+        let merged = merge_services([fresh_adb, stale_native]);
+        assert_eq!(merged.len(), 1);
+        assert_eq!(merged[0].port, "42100");
+    }
+
+    #[test]
+    fn service_matching_handles_rotated_tls_ports_and_rejects_other_devices() {
+        let svc = MdnsService {
+            name: "adb-TESTHW01-NEW2".into(),
+            service_type: "_adb-tls-connect._tcp".into(),
+            endpoint: "192.168.1.50:42100".into(),
+            host: "192.168.1.50".into(),
+            port: "42100".into(),
+        };
+        assert_eq!(tls_hw_prefix("adb-TESTHW01-OLD1._adb-tls-connect._tcp"), Some("adb-TESTHW01-".into()));
+        assert!(service_matches_hint(&svc, "adb-TESTHW01-OLD1._adb-tls-connect._tcp"));
+        assert!(service_matches_hint(&svc, "192.168.1.50:37000"));
+        assert!(!service_matches_hint(&svc, "adb-OTHERHW9-OLD1._adb-tls-connect._tcp"));
+        assert!(!service_matches_hint(&svc, "192.168.1.99:42100"));
     }
 }

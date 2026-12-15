@@ -84,23 +84,114 @@ pub fn parse_scrcpy_semver(v: &str) -> (u32, u32) {
     (major, minor)
 }
 
+/// Comprueba si un serial online en `adb devices` corresponde al mismo teléfono Wi-Fi
+/// que `hint` (mismo prefijo TLS `adb-<HW>-` o misma IPv4 aunque el puerto haya rotado).
+pub fn wifi_serial_matches_hint(online_serial: &str, hint: &str) -> bool {
+    let cand = online_serial.trim();
+    let orig = hint.trim();
+    if cand.is_empty() || orig.is_empty() {
+        return false;
+    }
+    if cand == orig {
+        return true;
+    }
+    if let (Some(p1), Some(p2)) = (crate::mdns::tls_hw_prefix(cand), crate::mdns::tls_hw_prefix(orig))
+        && p1 == p2
+    {
+        return true;
+    }
+    fn ip_of(s: &str) -> Option<&str> {
+        if s.contains("._adb-tls-") {
+            return None;
+        }
+        let (host, _) = s.rsplit_once(':')?;
+        if host.is_empty() { None } else { Some(host) }
+    }
+    if let (Some(h1), Some(h2)) = (ip_of(cand), ip_of(orig))
+        && h1 == h2
+    {
+        return true;
+    }
+    false
+}
+
 /// Espera a que el teléfono vuelva a estar disponible en adb (tras un corte de
-/// USB, un cambio de cargador o una caída de Wi-Fi). Devuelve true si volvió.
-pub async fn wait_for_device(adb: &Path, serial: &str, timeout: Duration) -> bool {
+/// USB, un cambio de cargador, bloqueo de pantalla o rotación de puerto Wi-Fi mDNS).
+/// Devuelve el serial vivo con el que quedó conectado (`Some(live_serial)`).
+pub async fn wait_for_device_resolving(adb: &Path, serial: &str, timeout: Duration) -> Option<String> {
+    let wifi = is_wifi_serial(serial);
     let is_ip = serial.contains(':') && !serial.contains("._adb-tls-connect");
     let deadline = std::time::Instant::now() + timeout;
+    let mut attempt_idx = 0u32;
+
     while std::time::Instant::now() < deadline {
-        if is_ip {
-            let _ = run_adb(adb, &["connect", serial]).await;
-        }
+        // 1. Vía rápida: el mismo serial volvió online.
         if let Ok(state) = run_adb(adb, &["-s", serial, "get-state"]).await
             && state.trim() == "device"
         {
-            return true;
+            return Some(serial.to_string());
         }
-        tokio::time::sleep(Duration::from_millis(800)).await;
+
+        if wifi {
+            // 2. Desatascar sesiones Wi-Fi en estado offline.
+            let _ = run_adb(adb, &["reconnect", "offline"]).await;
+
+            // 3. Comprobar si el teléfono ya apareció online bajo otro puerto/formato en `adb devices`.
+            if let Ok(devs_out) = run_adb(adb, &["devices"]).await {
+                for line in devs_out.lines().skip(1) {
+                    let mut parts = line.split_whitespace();
+                    let Some(s) = parts.next() else { continue };
+                    let Some(st) = parts.next() else { continue };
+                    if st == "device" && wifi_serial_matches_hint(s, serial) {
+                        return Some(s.to_string());
+                    }
+                }
+            }
+
+            // 4. Descubrimiento activo mDNS (`adb mdns services` + consulta multicast `mdns-sd` + último endpoint conocido).
+            let candidates = crate::mdns::find_wifi_candidates_for(serial).await;
+            for cand in candidates {
+                if std::time::Instant::now() >= deadline {
+                    break;
+                }
+                if is_ip && cand.endpoint != serial {
+                    let _ = run_adb(adb, &["disconnect", serial]).await;
+                }
+                let _ = run_adb(adb, &["connect", &cand.endpoint]).await;
+
+                // Si adb lo mapeó de vuelta al serial TLS original, preferirlo; si no, usar `ip:puerto`.
+                if let Ok(state) = run_adb(adb, &["-s", serial, "get-state"]).await
+                    && state.trim() == "device"
+                {
+                    return Some(serial.to_string());
+                }
+                if let Ok(state) = run_adb(adb, &["-s", &cand.endpoint, "get-state"]).await
+                    && state.trim() == "device"
+                {
+                    return Some(cand.endpoint);
+                }
+            }
+
+            // Si en el primer ciclo aún no había candidatos mDNS para un serial IP directo, reintentar su IP.
+            if attempt_idx == 0 && is_ip {
+                let _ = run_adb(adb, &["connect", serial]).await;
+                if let Ok(state) = run_adb(adb, &["-s", serial, "get-state"]).await
+                    && state.trim() == "device"
+                {
+                    return Some(serial.to_string());
+                }
+            }
+        }
+
+        attempt_idx = attempt_idx.saturating_add(1);
+        tokio::time::sleep(Duration::from_millis(900)).await;
     }
-    false
+    None
+}
+
+/// Espera a que el teléfono vuelva a estar disponible en adb. Devuelve true si volvió.
+pub async fn wait_for_device(adb: &Path, serial: &str, timeout: Duration) -> bool {
+    wait_for_device_resolving(adb, serial, timeout).await.is_some()
 }
 
 /// Rutas necesarias para hablar con el servidor scrcpy.
@@ -755,6 +846,9 @@ pub struct ProfileRequest {
     /// Evitar que el teléfono se bloquee/duerma mientras la cámara está activa (default: true).
     #[serde(rename = "stayAwake", default)]
     pub stay_awake: Option<bool>,
+    /// Apagar el panel físico del teléfono por software mientras la webcam sigue activa.
+    #[serde(rename = "screenOff", default)]
+    pub screen_off: Option<bool>,
 }
 
 /// ¿Serial de una conexión inalámbrica? (IP:puerto o adb-tls por mDNS)
@@ -1973,5 +2067,19 @@ Device 1 static info:
         assert_eq!(s1080.fps, vec![15, 20, 24, 30]);
         assert!(s1080.high_speed_fps.is_empty());
         forget_device(serial);
+    }
+
+    #[test]
+    fn matches_wifi_serials_across_port_or_tag_rotations() {
+        assert!(wifi_serial_matches_hint(
+            "adb-TESTHW01-NEWTAG._adb-tls-connect._tcp",
+            "adb-TESTHW01-OLDTAG._adb-tls-connect._tcp"
+        ));
+        assert!(wifi_serial_matches_hint("192.168.1.42:43210", "192.168.1.42:37000"));
+        assert!(!wifi_serial_matches_hint("192.168.1.99:43210", "192.168.1.42:37000"));
+        assert!(!wifi_serial_matches_hint(
+            "adb-OTHERHW9-NEWTAG._adb-tls-connect._tcp",
+            "adb-TESTHW01-OLDTAG._adb-tls-connect._tcp"
+        ));
     }
 }

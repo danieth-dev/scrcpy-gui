@@ -69,6 +69,12 @@ fn build_tray_menu(app: &AppHandle) -> tauri::Result<(Menu<tauri::Wry>, String)>
                 let pause_label = if vcam.paused { "Reanudar webcam" } else { "Pausar webcam (privacidad)" };
                 items.push(Box::new(MenuItem::with_id(app, "tray_toggle_pause", pause_label, true, None::<&str>)?));
             }
+            let screen_label = if vcam.screen_off {
+                "Encender pantalla del teléfono"
+            } else {
+                "Apagar pantalla del teléfono (ahorro)"
+            };
+            items.push(Box::new(MenuItem::with_id(app, "tray_toggle_screen_off", screen_label, true, None::<&str>)?));
         }
         items.push(Box::new(MenuItem::with_id(app, "tray_stop_all", "Detener sesiones activas", true, None::<&str>)?));
         items.push(Box::new(PredefinedMenuItem::separator(app)?));
@@ -182,6 +188,13 @@ pub fn run() {
                             let _ = vcam.toggle_paused(&app_c).await;
                         });
                     }
+                    "tray_toggle_screen_off" => {
+                        let app_c = app.clone();
+                        tauri::async_runtime::spawn(async move {
+                            let vcam = app_c.state::<VcamManager>().inner().clone();
+                            let _ = vcam.toggle_screen_off(&app_c).await;
+                        });
+                    }
                     "tray_stop_all" => {
                         let app_c = app.clone();
                         tauri::async_runtime::spawn(async move {
@@ -283,6 +296,7 @@ pub fn run() {
             vcam_set_window_visible,
             vcam_set_always_on_top,
             vcam_set_mirror,
+            vcam_set_screen_off,
             vcam_install_driver,
             device_profile,
             apply_settings

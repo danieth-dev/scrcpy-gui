@@ -16,6 +16,7 @@
       serial: null,
       showWindow: false,
       paused: false,
+      screenOff: false,
       alwaysOnTop: false,
       consumerActive: false,
       supportsLiveControls: false,
@@ -150,7 +151,7 @@
   // ── 3. Persistencia de Ajustes y Recientes ─────────────────────────
   function defaultSettings() {
     return {
-      settingsVersion: 2,
+      settingsVersion: 3,
       quality: 'max',      // 'max' = lo mejor que dé el teléfono; 'custom' = elegido
       preset: 'max',
       maxSize: 0,          // cámara: altura (0 = máxima del teléfono)
@@ -172,7 +173,7 @@
       deviceProtection: true,
       autoConnectAction: 'none', // 'none' | 'mirror' | 'vcam'
       autoWifiOnUsb: false,
-      autoReconnectWifi: false,
+      autoReconnectWifi: true,
       lang: 'auto', // 'auto' | 'es' | 'en'
     };
   }
@@ -300,6 +301,12 @@
       if (!(Number(parsed.settingsVersion) >= 2)) {
         merged.screenOff = false;
         merged.settingsVersion = 2;
+        migrated = true;
+      }
+      if (!(Number(parsed.settingsVersion) >= 3)) {
+        // v2.5.1: activar reconexión automática por Wi-Fi para teléfonos ya vinculados.
+        merged.autoReconnectWifi = true;
+        merged.settingsVersion = 3;
         migrated = true;
       }
       if (migrated) {
@@ -544,7 +551,7 @@
         dev.serial, dev.state || 'device', dev.brand, dev.model, dev.isWifi ? 1 : 0, dev.androidVersion, dev.batteryLevel,
         s ? `S:${s.mode}:${s.resolution}:${s.fps}:${s.recording ? 1 : 0}:${state.settings.alwaysOnTop ? 1 : 0}` : '',
         vcam
-          ? `V:${state.vcam.showWindow ? 'W' : 'H'}:${state.vcam.paused ? 'P' : 'L'}:${state.vcam.alwaysOnTop ? 'T' : ''}:${state.vcam.consumerActive ? 'C' : ''}:${state.vcam.resolution || ''}:${state.settings.cameraFacing}:${state.settings.orientation}:${state.settings.cameraMirror ? 1 : 0}:${state.settings.cameraTorch ? 1 : 0}:${Number(state.settings.cameraZoom || 1).toFixed(1)}`
+          ? `V:${state.vcam.showWindow ? 'W' : 'H'}:${state.vcam.paused ? 'P' : 'L'}:${state.vcam.screenOff ? 'O' : ''}:${state.vcam.alwaysOnTop ? 'T' : ''}:${state.vcam.consumerActive ? 'C' : ''}:${state.vcam.resolution || ''}:${state.settings.cameraFacing}:${state.settings.orientation}:${state.settings.cameraMirror ? 1 : 0}:${state.settings.cameraTorch ? 1 : 0}:${Number(state.settings.cameraZoom || 1).toFixed(1)}`
           : (state.vcam.isDriverInstalled ? 'D1' : 'D0'),
         hKey, rec ? 1 : 0,
       ].join('|');
@@ -699,6 +706,9 @@
             <button type="button" class="vcam-ctrl ${isVcamPaused ? 'is-warn' : ''}" data-vc="pause" title="${isVcamPaused ? 'Reanudar vídeo de la cámara' : 'Pausar vídeo (pantalla de privacidad sin desconectar la webcam)'}">
               <svg class="ico"><use href="${isVcamPaused ? '#i-play' : '#i-pause'}"/></svg>${isVcamPaused ? 'Reanudar' : 'Pausar'}
             </button>` : ''}
+            <button type="button" class="vcam-ctrl ${state.vcam.screenOff ? 'is-on' : ''}" data-vc="screenOff" title="${state.vcam.screenOff ? 'Encender la pantalla física del teléfono' : 'Apagar la pantalla del teléfono para ahorrar batería sin cortar la cámara (evita pulsar el botón físico)'}">
+              <svg class="ico"><use href="#i-screen-off"/></svg>${state.vcam.screenOff ? 'Pantalla off' : 'Apagar pant.'}
+            </button>
             <button type="button" class="vcam-ctrl ${curTorch && torchAllowed ? 'is-on' : ''}" data-vc="torch" ${torchAllowed ? '' : 'disabled'} title="${torchAllowed ? 'Encender o apagar la linterna' : 'La linterna solo está disponible en la cámara trasera'}">
               <svg class="ico"><use href="#i-flash"/></svg>Linterna
             </button>
@@ -716,7 +726,7 @@
             <output class="mono">${curZoom.toFixed(1)}×</output>
           </div>
           <div class="vcam-bar-tip">
-            ${state.platform === 'linux'
+            ${state.vcam.screenOff ? '<b>Pantalla apagada (ahorro activo)</b> · ' : ''}${state.platform === 'linux'
               ? `Elige <b>${escHtml(vcamDisplayName)}</b> en OBS, Discord, Zoom o navegador.`
               : `Elige <b>${escHtml(vcamDisplayName)}</b> en Cámara, Teams, Discord, OBS, Zoom o navegador${isVcamWindow ? ' · clic derecho en «scrcpy Cámara» para atajos.' : '.'}`}
           </div>
@@ -1145,6 +1155,7 @@
     state.vcam.serial = null;
     state.vcam.showWindow = false;
     state.vcam.paused = false;
+    state.vcam.screenOff = false;
     state.vcam.alwaysOnTop = false;
     state.vcam.consumerActive = false;
     state.vcam.startedAt = null;
@@ -1192,6 +1203,25 @@
         state.vcam.paused = !!res.paused;
         renderDeviceCards();
         showToast(state.vcam.paused ? 'Webcam en pausa (privacidad)' : 'Webcam reanudada', 'info');
+      } else if (res && res.error) {
+        showToast(res.error, 'warn');
+      }
+    } else if (action === 'screenOff') {
+      if (!window.api.vcamSetScreenOff) return;
+      const next = !state.vcam.screenOff;
+      const res = await window.api.vcamSetScreenOff(next);
+      if (res && res.ok) {
+        state.vcam.screenOff = !!res.screenOff;
+        state.settings.screenOff = !!res.screenOff;
+        if (chkScreenOff) chkScreenOff.checked = !!res.screenOff;
+        saveSettings();
+        renderDeviceCards();
+        showToast(
+          state.vcam.screenOff
+            ? 'Pantalla del teléfono apagada · La webcam sigue activa ahorrando batería'
+            : 'Pantalla del teléfono encendida',
+          'info'
+        );
       } else if (res && res.error) {
         showToast(res.error, 'warn');
       }
@@ -1275,6 +1305,7 @@
         state.vcam.running = true;
         state.vcam.serial = serial;
         state.vcam.showWindow = !!showWindow;
+        state.vcam.screenOff = !!res.screenOff;
         state.vcam.startedAt = res.startedAt || Date.now();
         state.vcam.profile = res.profile || null;
         if (res.profile) {
@@ -1310,6 +1341,7 @@
       state.vcam.serial = status.serial || null;
       state.vcam.showWindow = !!(status.running && status.showWindow);
       state.vcam.paused = !!(status.running && status.paused);
+      state.vcam.screenOff = !!(status.running && status.screenOff);
       state.vcam.alwaysOnTop = !!(status.running && status.alwaysOnTop);
       state.vcam.consumerActive = !!(status.running && status.consumerActive);
       state.vcam.supportsLiveControls = !!status.supportsLiveControls;
@@ -1832,7 +1864,7 @@
     runDiagnosticsUI();
   }
 
-  const autoWifiConnectTried = new Set();
+  const autoWifiConnectTried = new Map();
 
   function renderDiscoveredWifi() {
     if (!discoveredWifiBlock || !discoveredWifiList) return;
@@ -1849,12 +1881,15 @@
     }
     discoveredWifiBlock.hidden = false;
 
+    const now = Date.now();
     list.forEach((svc) => {
-      // Auto-reconexión inteligente Wi-Fi (Android 11+ mDNS) cuando está activada
-      if (state.settings.autoReconnectWifi && !autoWifiConnectTried.has(svc.endpoint)) {
-        autoWifiConnectTried.add(svc.endpoint);
+      // Auto-reconexión inteligente Wi-Fi (Android 11+ mDNS) con enfriamiento de 10 s
+      const lastTry = autoWifiConnectTried.get(svc.endpoint) || 0;
+      if (state.settings.autoReconnectWifi && (now - lastTry) >= 10000) {
+        autoWifiConnectTried.set(svc.endpoint, now);
         window.api.connectWifi(svc.host, svc.port).then((res) => {
           if (res && res.ok) {
+            autoWifiConnectTried.delete(svc.endpoint);
             showToast(`Reconectado automáticamente por Wi-Fi (${svc.name})`, 'success');
             refreshDevices();
           }
@@ -1937,13 +1972,14 @@
       const checkedAction = [...autoActionRadios].find((r) => r.checked);
       state.settings.autoConnectAction = checkedAction ? checkedAction.value : 'none';
       state.settings.autoWifiOnUsb = chkAutoWifiOnUsb ? chkAutoWifiOnUsb.checked : false;
-      state.settings.autoReconnectWifi = chkAutoReconnectWifi ? chkAutoReconnectWifi.checked : false;
+      state.settings.autoReconnectWifi = chkAutoReconnectWifi ? chkAutoReconnectWifi.checked : true;
       const checkedLang = [...langRadios].find((r) => r.checked);
       state.settings.lang = checkedLang ? checkedLang.value : 'auto';
       saveSettings();
       applyLanguage();
       renderDeviceCards({ force: true });
       renderSessionsUI();
+      applyLive({ silent: true });
     };
     autoActionRadios.forEach((r) => r.addEventListener('change', saveAutomation));
     if (chkAutoWifiOnUsb) chkAutoWifiOnUsb.addEventListener('change', saveAutomation);
@@ -2152,6 +2188,7 @@
       screenFps: s.screenFps || 60,
       quality: s.quality || 'custom',
       deviceProtection: s.deviceProtection !== false,
+      autoReconnectWifi: s.autoReconnectWifi !== false,
     };
   }
 
@@ -2570,20 +2607,29 @@
       window.api.onReconnected((r) => {
         if (!r || !r.serial) return;
         delete state.reconnecting[r.serial];
+        if (r.oldSerial) delete state.reconnecting[r.oldSerial];
         if (r.kind === 'vcam') {
+          state.vcam.serial = r.serial;
           if (r.profile) {
             state.vcam.profile = r.profile;
             state.vcam.resolution = profileRes(r.profile);
           }
-        } else if (state.sessions[r.serial]) {
-          const s = state.sessions[r.serial];
-          if (r.pid) s.pid = r.pid;
-          if (r.profile) {
-            s.resolution = profileRes(r.profile).replace('x', '×');
-            s.fps = r.profile.fps;
+        } else {
+          if (r.oldSerial && r.oldSerial !== r.serial && state.sessions[r.oldSerial]) {
+            state.sessions[r.serial] = { ...state.sessions[r.oldSerial], serial: r.serial };
+            delete state.sessions[r.oldSerial];
+          }
+          if (state.sessions[r.serial]) {
+            const s = state.sessions[r.serial];
+            if (r.pid) s.pid = r.pid;
+            if (r.profile) {
+              s.resolution = profileRes(r.profile).replace('x', '×');
+              s.fps = r.profile.fps;
+            }
           }
         }
         showToast(r.kind === 'vcam' ? 'Cámara Virtual reconectada' : 'Sesión reconectada', 'success');
+        refreshDevices();
         renderDeviceCards();
         renderSessionsUI();
         scheduleProfilePreview();
@@ -2794,6 +2840,12 @@
         if (!st || !state.vcam.running) return;
         if (typeof st.showWindow === 'boolean') state.vcam.showWindow = st.showWindow;
         if (typeof st.paused === 'boolean') state.vcam.paused = st.paused;
+        if (typeof st.screenOff === 'boolean') {
+          state.vcam.screenOff = st.screenOff;
+          state.settings.screenOff = st.screenOff;
+          if (chkScreenOff) chkScreenOff.checked = st.screenOff;
+          saveSettings();
+        }
         if (typeof st.alwaysOnTop === 'boolean') state.vcam.alwaysOnTop = st.alwaysOnTop;
         if (typeof st.consumerActive === 'boolean') state.vcam.consumerActive = st.consumerActive;
         if (typeof st.mirror === 'boolean') {

@@ -386,9 +386,9 @@ pub async fn get_devices(active_scrcpy_serials: HashSet<String>) -> DevicesResul
 
     let (mut serials, mut offline_wifi, mut unauthorized) = parse_lines(&output);
 
-    // Si solo hay dispositivos WiFi offline, intentar reconectarlos
-    if serials.is_empty() && !offline_wifi.is_empty() {
-        adb_quiet(["reconnect", "offline"], 4000).await;
+    // Si hay dispositivos WiFi offline (incluso con otros dispositivos presentes), intentar reconectarlos
+    if !offline_wifi.is_empty() {
+        adb_quiet(["reconnect", "offline"], 3500).await;
         if let Ok(new_out) = run_adb(["devices"], DEFAULT_TIMEOUT_MS).await {
             output = new_out;
             let (new_serials, new_offline, new_unauth) = parse_lines(&output);
@@ -398,18 +398,23 @@ pub async fn get_devices(active_scrcpy_serials: HashSet<String>) -> DevicesResul
         }
     }
 
-    // Limpiar entradas WiFi offline obsoletas
-    for off in &offline_wifi {
-        if is_ip_serial(off) {
+    // Limpiar entradas WiFi IP offline obsoletas ANTES de descubrir/reconectar nuevos puertos
+    let stale_ip_disconnects: Vec<_> = offline_wifi
+        .iter()
+        .filter(|off| is_ip_serial(off))
+        .map(|off| {
             let off_clone = off.clone();
-            tokio::spawn(async move {
-                adb_quiet(["disconnect", &off_clone], 3000).await;
-            });
-        }
+            async move {
+                adb_quiet(["disconnect", &off_clone], 1500).await;
+            }
+        })
+        .collect();
+    if !stale_ip_disconnects.is_empty() {
+        futures::future::join_all(stale_ip_disconnects).await;
     }
 
-    // Autoconexión Wi-Fi por mDNS (cada ~8 s): detecta teléfonos ya vinculados
-    // aunque Android haya cambiado de puerto y los conecta automáticamente.
+    // Autoconexión Wi-Fi por mDNS (cada ~3 s): detecta teléfonos ya vinculados
+    // aunque Android haya dormido o cambiado de puerto y los conecta automáticamente.
     let initial_ips: HashSet<String> = serials
         .iter()
         .filter_map(|s| re_leading_ip().captures(s).and_then(|c| c.get(1)).map(|m| m.as_str().to_string()))
@@ -437,6 +442,13 @@ pub async fn get_devices(active_scrcpy_serials: HashSet<String>) -> DevicesResul
         futures.push(describe_device(s, "device"));
     }
     let raw_devices = futures::future::join_all(futures).await;
+
+    // Recordar los endpoints Wi-Fi online para reconectar en segundos si el teléfono se suspende.
+    for d in &raw_devices {
+        if d.is_wifi && d.state == "device" {
+            crate::mdns::remember_online_wifi(&d.serial, &d.ip);
+        }
+    }
 
     // Deduplicar cuando el mismo teléfono aparece dos veces por WiFi (IP + mDNS)
     let mut wifi_by_hw: HashMap<String, DeviceInfo> = HashMap::new();
