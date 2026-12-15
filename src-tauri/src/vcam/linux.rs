@@ -1659,7 +1659,7 @@ mod tests {
         let cmd3 = build_pw_server_cmd("3.3.1", "0123abcd", &prof, (3, 3), false, true);
         assert!(cmd3.contains("send_stream_meta=false"));
         assert!(cmd3.contains("camera_zoom=1.5"));
-        assert!(cmd3.contains("capture_orientation=90"));
+        assert!(cmd3.contains("capture_orientation=270"));
         assert!(cmd3.contains("stay_awake=true screen_off_timeout=3600000"));
         assert!(!cmd3.contains("flip"));
 
