@@ -1553,7 +1553,11 @@ pub fn resolve_screen(caps: Option<&DeviceCaps>, req: &ScreenRequest) -> ScreenP
         }
     };
 
-    let want_fps = if is_max { max_refresh } else { req.fps.unwrap_or(60).clamp(1, 240) };
+    let want_fps = match req.fps {
+        _ if is_max => max_refresh,
+        None | Some(0) => max_refresh,
+        Some(v) => v.clamp(1, 240),
+    };
     let fps = want_fps.min(max_refresh);
     if fps < want_fps && display.is_some() {
         notes.push(format!("La pantalla refresca como máximo a {max_refresh} Hz"));

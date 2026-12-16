@@ -1,11 +1,15 @@
 {
   "name": "scrcpy-gui",
-  "version": "2.5.1",
+  "version": "2.6.0",
   "description": "Interfaz gráfica nativa para scrcpy en Rust con Tauri v2",
   "scripts": {
     "start": "node scripts/sync-ui.js && tauri dev",
     "dev": "node scripts/sync-ui.js && tauri dev",
     "build": "node scripts/build-release.js",
+    "build:ui": "vite build",
+    "check:ui": "svelte-check --tsconfig ./tsconfig.json",
+    "test": "vitest run",
+    "test:ui": "vitest run",
     "build:linux": "node scripts/build-release.js --config src-tauri/tauri.linux.conf.json",
     "build:portable": "node scripts/build-portable.js",
     "build:all": "node scripts/build-release.js && node scripts/build-portable.js --skip-build",
@@ -21,7 +25,13 @@
     "url": "https://github.com/danieth-dev/scrcpy-gui/issues"
   },
   "devDependencies": {
-    "@tauri-apps/cli": "^2.12.4"
+    "@sveltejs/vite-plugin-svelte": "^7.3.3",
+    "@tauri-apps/cli": "^2.12.4",
+    "svelte": "^5.61.1",
+    "svelte-check": "^4.8.1",
+    "typescript": "^6.0.3",
+    "vite": "^8.4.4",
+    "vitest": "^5.1.2"
   },
   "author": {
     "name": "danieth",

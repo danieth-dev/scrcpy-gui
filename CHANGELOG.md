@@ -4,6 +4,17 @@ Todos los cambios notables de **scrcpy GUI** se documentan aquí.
 Formato basado en [Keep a Changelog](https://keepachangelog.com/es-ES/1.1.0/).
 Versionado: [SemVer](https://semver.org/lang/es/).
 
+## [2.6.0] — 2026-12-16
+
+### Mejorado — Evolución Fase 4: Frontend migrado a TypeScript + Svelte 5 + Vite + Vitest + i18n completo ES/EN
+- **Arquitectura modular reactiva bajo `ui/src/` (reemplaza `renderer.js`, `index.html` y `tauri-bridge.js`):**
+  - **Svelte 5 (runes `$state`, `$derived`, `$effect`) + TypeScript estricto (`svelte-check`, 0 errores / 0 avisos) + Vite 8 (Rolldown/Oxc):** compilación de producción en `< 0.5 s` con `~61.8 KB` gzipped totales (HTML + CSS + JS) y CSP estricto sin `unsafe-eval`.
+  - **Capa IPC tipada (`ui/src/lib/ipc.ts` + `types.ts`):** tipado completo de todos los comandos `invoke` y eventos `listen` entre Rust y la interfaz.
+  - **Internacionalización 100 % Español / English (`ui/src/lib/i18n.ts`):** cambio de idioma en caliente en todas las vistas, controles rápidos, modales, diagnósticos y notificaciones, con paridad estricta de claves y marcadores verificada en CI.
+  - **Suite de tests frontend (`Vitest`) integrada en CI (Windows y Linux):** cubre migración de ajustes (`v2.1 → v2.2 → v2.5.1 → v2.6`), orientación horizontal/vertical, resolución de fps por cámara, resumen de errores y paridad ES/EN.
+- **Modo «Pantalla» 100 % automático por dispositivo:**
+  - Eliminados los selectores redundantes de resolución y fluidez de pantalla en *Ajustes*: la transmisión de pantalla utiliza siempre automáticamente la **resolución nativa** y los **hercios máximos reales** (60 / 90 / 120 / 144 Hz) de cada teléfono conectado (`screenRes: 0`, `screenFps: 0`).
+
 ## [2.5.1] — 2026-12-15
 
 ### Corregido y mejorado — Pantalla apagada sin cortar la webcam + Reconexión Wi-Fi automática fiable

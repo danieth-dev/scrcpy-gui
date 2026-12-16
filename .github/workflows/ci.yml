@@ -17,7 +17,8 @@ jobs:
 
       - uses: actions/setup-node@v4
         with:
-          node-version: 20
+          node-version: 22
+          cache: npm
 
       - uses: dtolnay/rust-toolchain@stable
         with:
@@ -27,11 +28,12 @@ jobs:
         with:
           workspaces: src-tauri -> target
 
-      - name: Verificar sintaxis y sincronización de la UI
+      - name: Instalar dependencias npm y verificar frontend (TypeScript, Svelte 5, Vitest, Vite)
         run: |
-          node --check renderer.js
-          node --check tauri-bridge.js
-          node scripts/sync-ui.js
+          npm ci
+          npm run check:ui
+          npm test
+          npm run sync:ui
 
       - name: Tests unitarios (Rust)
         working-directory: src-tauri
@@ -63,7 +65,8 @@ jobs:
 
       - uses: actions/setup-node@v4
         with:
-          node-version: 20
+          node-version: 22
+          cache: npm
 
       - uses: dtolnay/rust-toolchain@stable
         with:
@@ -73,11 +76,12 @@ jobs:
         with:
           workspaces: src-tauri -> target
 
-      - name: Verificar sintaxis y sincronización de la UI
+      - name: Instalar dependencias npm y verificar frontend (TypeScript, Svelte 5, Vitest, Vite)
         run: |
-          node --check renderer.js
-          node --check tauri-bridge.js
-          node scripts/sync-ui.js
+          npm ci
+          npm run check:ui
+          npm test
+          npm run sync:ui
 
       - name: Tests unitarios (Rust)
         working-directory: src-tauri

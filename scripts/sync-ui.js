@@ -1,31 +1,33 @@
+/**
+ * sync-ui.js
+ * Compila el frontend TypeScript + Svelte 5 (ui/) con Vite hacia dist-ui/
+ * y copia los iconos estáticos (logo.png, logo.ico) que referencia la app.
+ */
 const fs = require('fs');
 const path = require('path');
+const { spawnSync } = require('child_process');
 
 const root = path.join(__dirname, '..');
 const dist = path.join(root, 'dist-ui');
+const viteCli = path.join(root, 'node_modules', 'vite', 'bin', 'vite.js');
 
-if (!fs.existsSync(dist)) {
-  fs.mkdirSync(dist, { recursive: true });
+const res = spawnSync(process.execPath, [viteCli, 'build'], {
+  cwd: root,
+  stdio: 'inherit',
+});
+
+if (res.status !== 0) {
+  console.error('[sync-ui] Error compilando la UI con Vite.');
+  process.exit(res.status ?? 1);
 }
 
-const files = [
-  'index.html',
-  'style.css',
-  'renderer.js',
-  'tauri-bridge.js',
-  'logo.png',
-  'logo.ico'
-];
-
-for (const file of files) {
-  const src = path.join(root, file);
-  const dest = path.join(dist, file);
+for (const asset of ['logo.png', 'logo.ico']) {
+  const src = path.join(root, asset);
+  const dst = path.join(dist, asset);
   if (fs.existsSync(src)) {
-    fs.copyFileSync(src, dest);
-    console.log(`[sync-ui] Copiado: ${file}`);
-  } else {
-    console.warn(`[sync-ui] Advertencia: no se encontró ${file}`);
+    fs.copyFileSync(src, dst);
+    console.log(`[sync-ui] Copiado: ${asset}`);
   }
 }
 
-console.log('[sync-ui] Sincronización completada con éxito.');
+console.log('[sync-ui] UI compilada y sincronizada en dist-ui/.');
